@@ -7,7 +7,7 @@ from html import escape
 from urllib.parse import urlsplit
 
 from aiogram import F
-from aiogram.filters import Command
+from aiogram.filters import Command, or_f
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from src.bot.sessions import ExpiringSet
 
@@ -39,7 +39,7 @@ async def has_subscription(analytics_store, user_id):
 def register_subscription_handlers(router):
     private = F.chat.type == 'private'
 
-    @router.message(private, Command('subscribe') | (F.text == SUBSCRIBE_BUTTON))
+    @router.message(private, or_f(Command('subscribe'), F.text == SUBSCRIBE_BUTTON))
     async def subscribe(message, analytics_store):
         user_id = message.from_user.id
         paid = await asyncio.to_thread(analytics_store.subscriptions.paid_period, user_id)
@@ -63,7 +63,7 @@ def register_subscription_handlers(router):
             rows.append([InlineKeyboardButton(text='Оформить за 50 ⭐', callback_data='subscription:buy')])
         await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
-    @router.message(private, Command('donate') | (F.text == DONATE_BUTTON))
+    @router.message(private, or_f(Command('donate'), F.text == DONATE_BUTTON))
     async def donate(message):
         url = os.getenv('BOOSTY_URL', '').strip()
         card = os.getenv('DONATION_CARD_NUMBER', '').strip()

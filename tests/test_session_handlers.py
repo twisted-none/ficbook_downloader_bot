@@ -3,12 +3,47 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from aiogram import Bot, Dispatcher
+from aiogram.types import Update
+
 from src.bot import app
+from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
+from src.bot.subscriptions import DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON
 from src.bot.types import SettingsDraft, SettingsSession
 from src.core.models import ChapterPreview, StoryPreview
 
 
 class SessionHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_commands_keyboard_labels_and_story_links_route_through_dispatcher(self):
+        dispatcher = Dispatcher()
+        dispatcher.message.handlers.extend(app.router.message.handlers)
+
+        @dispatcher.message.middleware()
+        async def capture_handler(handler, event, data):
+            return data['handler'].callback.__name__
+
+        routes = {
+            ('/help', '🆘 Поддержка'): 'on_help',
+            ('/settings', '⚙️ Настройки'): 'on_settings',
+            ('/subscribe', SUBSCRIBE_BUTTON): 'subscribe',
+            ('/donate', DONATE_BUTTON): 'donate',
+            ('/search', SEARCH_BUTTON): 'start_search',
+            ('/follow', FOLLOW_BUTTON): 'start',
+            ('/following', FOLLOWING_BUTTON): 'following',
+            ('https://ficbook.net/readfic/123',): 'on_link',
+        }
+        async with Bot('111111:fake_test_token').context() as bot:
+            for messages, expected in routes.items():
+                for text in messages:
+                    with self.subTest(text=text):
+                        update = Update.model_validate({
+                            'update_id': 1,
+                            'message': {'message_id': 1, 'date': 1, 'text': text,
+                                        'chat': {'id': 231853, 'type': 'private'},
+                                        'from': {'id': 231853, 'is_bot': False, 'first_name': 'Reader'}},
+                        })
+                        self.assertEqual(await dispatcher.feed_update(bot, update), expected)
+
     async def test_chapter_selection_accepts_only_replies_after_new_prompt(self):
         url = 'https://ficbook.net/readfic/1'
         preview = StoryPreview('Работа', 'Автор', url, [ChapterPreview(1, 'Первая'), ChapterPreview(2, 'Вторая')])

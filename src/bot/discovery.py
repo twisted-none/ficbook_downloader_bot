@@ -3,7 +3,7 @@ from html import escape
 from secrets import token_urlsafe
 
 from aiogram import F
-from aiogram.filters import Command
+from aiogram.filters import Command, or_f
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from src.bot.ficbook_search import clear_form, register_ficbook_search, start_form
@@ -97,7 +97,7 @@ def clear_search(message):
 def register_discovery_handlers(router, download, download_batch):
     register_ficbook_search(router, _show)
 
-    @router.message(Command('search') | (F.text == SEARCH_BUTTON))
+    @router.message(or_f(Command('search'), F.text == SEARCH_BUTTON))
     async def start_search(message, analytics_store):
         if not await has_subscription(analytics_store, message.from_user.id):
             await message.answer('Поиск доступен по подписке. Подробнее в /subscribe.')

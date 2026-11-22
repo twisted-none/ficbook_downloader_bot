@@ -25,7 +25,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, or_f
 from aiogram.types import (
     BufferedInputFile,
     BotCommand,
@@ -504,7 +504,7 @@ async def on_start(message: Message, analytics_store: AnalyticsStore, admin_chat
     await message.answer(WELCOME_TEXT, reply_markup=_main_keyboard_for_message(message, admin_chat_id))
 
 
-@router.message(Command("help") | (F.text == "🆘 Поддержка"))
+@router.message(or_f(Command("help"), F.text == "🆘 Поддержка"))
 async def on_help(message: Message, admin_chat_id: int | None) -> None:
     if not message.from_user:
         return
@@ -519,7 +519,7 @@ async def on_help(message: Message, admin_chat_id: int | None) -> None:
     )
 
 
-@router.message(Command("settings") | (F.text == "⚙️ Настройки"))
+@router.message(or_f(Command("settings"), F.text == "⚙️ Настройки"))
 async def on_settings(message: Message, analytics_store: AnalyticsStore, admin_chat_id: int | None) -> None:
     if not message.from_user:
         return

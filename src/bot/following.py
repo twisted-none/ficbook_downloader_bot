@@ -12,7 +12,7 @@ from secrets import token_urlsafe
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from aiogram import F
-from aiogram.filters import Command
+from aiogram.filters import Command, or_f
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from src.bot.sessions import ExpiringDict
@@ -194,11 +194,11 @@ def register_follow_handlers(router):
         _drafts[user_id] = Draft(token_urlsafe(7), 'url')
         await message.answer('Пришли ссылку на произведение, за которым хочешь следить. /cancel — отменить.')
 
-    @router.message(private, Command('follow') | (F.text == FOLLOW_BUTTON))
+    @router.message(private, or_f(Command('follow'), F.text == FOLLOW_BUTTON))
     async def start(message, analytics_store):
         await begin(message, message.from_user.id, analytics_store)
 
-    @router.message(private, Command('following') | (F.text == FOLLOWING_BUTTON))
+    @router.message(private, or_f(Command('following'), F.text == FOLLOWING_BUTTON))
     async def following(message, download_queues, analytics_store):
         user_id = message.from_user.id
         text, markup = _list_page(download_queues.saved_jobs.library, user_id, 0,
