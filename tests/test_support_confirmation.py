@@ -40,7 +40,7 @@ class SupportConfirmationTests(unittest.IsolatedAsyncioTestCase):
                 async def dispatched(*args, **kwargs):
                     keyboard = self.message.answer.call_args.kwargs["reply_markup"]
                     labels = [button.text for row in keyboard.keyboard for button in row]
-                    self.assertEqual(labels, ["/settings", "/help"])
+                    self.assertEqual(labels, ["⚙️ Настройки", "🆘 Поддержка", "⭐ Подписка", "🪙 Поддержать автора монетой"])
                 with patch.object(app, "_send_support_message", new=AsyncMock(side_effect=dispatched)), patch.object(
                     app, "on_link", new=AsyncMock(side_effect=dispatched)
                 ):
@@ -56,7 +56,8 @@ class SupportConfirmationTests(unittest.IsolatedAsyncioTestCase):
             await app.on_chapter_selection_text(self.message, **self.dependencies)
             download.assert_awaited_once()
         keyboard = self.message.answer.call_args.kwargs["reply_markup"]
-        self.assertEqual([button.text for row in keyboard.keyboard for button in row], ["/settings", "/help"])
+        self.assertEqual([button.text for row in keyboard.keyboard for button in row],
+                         ["⚙️ Настройки", "🆘 Поддержка", "⭐ Подписка", "🪙 Поддержать автора монетой"])
 
     def callback(self, action, user_id=10, message=None):
         return SimpleNamespace(data="support:" + action, from_user=SimpleNamespace(id=user_id),

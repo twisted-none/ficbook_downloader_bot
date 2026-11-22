@@ -1,0 +1,213 @@
+from dataclasses import dataclass, field
+from html import escape
+from secrets import token_urlsafe
+
+from aiogram import F
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+
+from src.bot.ficbook_search import clear_form, register_ficbook_search, start_form
+from src.bot.sessions import ExpiringDict
+from src.bot.subscriptions import SEARCH_BUTTON, has_subscription
+from src.core.download_queue import BATCH_LIMIT, QueueFullError
+from src.core.limits import ResourceLimitError, run_worker
+from src.sources.catalog_filters import CATALOG_GROUPS
+from src.sources.discovery import DiscoveryError, SEARCH_SOURCES, WorkList, load_author, search_works
+
+
+PAGE_SIZE = 5
+_views = ExpiringDict(max_entries=200)
+_inputs = ExpiringDict()
+
+
+@dataclass(slots=True)
+class SearchInput:
+    source: str = ''
+    author: WorkList | None = None
+    filters: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ResultsView:
+    user_id: int
+    chat_id: int
+    works: WorkList
+    author: bool
+    premium_only: bool
+
+
+def _markup(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _page(view, token, page, premium):
+    works = view.works
+    start = page * PAGE_SIZE
+    visible = works.works[start:start + PAGE_SIZE]
+    count = str(len(works.works)) if works.complete else f'не менее {len(works.works)}'
+    lines = [f'<b>{escape(works.title)}</b>', f'Найдено работ: {count}.', '']
+    if not works.complete and not works.works:
+        lines[1] = 'В проверенной части выдачи совпадений нет.'
+    rows = []
+    if visible and view.author:
+        text = 'Скачать все работы' if works.complete and len(works.works) <= BATCH_LIMIT else 'Скачать первые 25 работ'
+        rows.append([InlineKeyboardButton(text=text, callback_data=f'works:{token}:all:0')])
+    for index, work in enumerate(visible, start):
+        lines.append(f'{index + 1}. <a href="{escape(work.url, quote=True)}">{escape(work.title)}</a>')
+        rows.append([InlineKeyboardButton(text=work.title[:64], callback_data=f'works:{token}:get:{index}')])
+    arrows = []
+    if page:
+        arrows.append(InlineKeyboardButton(text='⬅️', callback_data=f'works:{token}:page:{page - 1}'))
+    if start + PAGE_SIZE < len(works.works):
+        arrows.append(InlineKeyboardButton(text='➡️', callback_data=f'works:{token}:page:{page + 1}'))
+    if arrows:
+        rows.append(arrows)
+    if view.author and premium:
+        rows.append([InlineKeyboardButton(text='🔎 Поиск по работам автора', callback_data=f'works:{token}:find:0')])
+    return '\n'.join(lines), _markup(rows) if rows else None
+
+
+async def _show(message, user_id, works, *, author=False, premium=False, premium_only=False):
+    token = token_urlsafe(8)
+    view = ResultsView(user_id, message.chat.id, works, author, premium_only)
+    text, markup = _page(view, token, 0, premium)
+    await message.answer(text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+    _views[token] = view
+
+
+async def show_author(message, url, analytics_store, queues):
+    user_id = message.from_user.id
+    try:
+        works = await queues.run_preview(lambda: run_worker(load_author, url), user_id=user_id)
+        await _show(message, user_id, works, author=True, premium=await has_subscription(analytics_store, user_id))
+    except (DiscoveryError, ResourceLimitError, QueueFullError) as error:
+        await message.answer(escape(str(error)))
+
+
+def _search_input(message):
+    return bool(message.from_user and message.text and not message.text.startswith('/')
+                and (message.chat.id, message.from_user.id) in _inputs)
+
+
+def clear_search(message):
+    form = clear_form(message)
+    return _inputs.pop((message.chat.id, message.from_user.id), None) or form
+
+
+def register_discovery_handlers(router, download, download_batch):
+    register_ficbook_search(router, _show)
+
+    @router.message(Command('search') | (F.text == SEARCH_BUTTON))
+    async def start_search(message, analytics_store):
+        if not await has_subscription(analytics_store, message.from_user.id):
+            await message.answer('Поиск доступен по подписке. Подробнее в /subscribe.')
+            return
+        clear_search(message)
+        await message.answer('На какой площадке ищем?', reply_markup=_markup([
+            [InlineKeyboardButton(text=source.name, callback_data=f'storysearch:{key}')]
+            for key, source in SEARCH_SOURCES.items()
+        ]))
+
+    @router.callback_query(F.data.startswith('storysearch:'))
+    async def select_source(callback, analytics_store):
+        if not isinstance(callback.message, Message) or callback.message.chat.id != callback.from_user.id:
+            await callback.answer()
+            return
+        if not await has_subscription(analytics_store, callback.from_user.id):
+            await callback.answer('Поиск доступен по подписке.', show_alert=True)
+            return
+        key = callback.data.removeprefix('storysearch:')
+        source = SEARCH_SOURCES.get(key)
+        if source is None:
+            await callback.answer('Площадка недоступна.', show_alert=True)
+            return
+        clear_search(callback.message.model_copy(update={'from_user': callback.from_user}))
+        if key == 'ficbook' or key in CATALOG_GROUPS:
+            await callback.answer()
+            await start_form(callback.message, callback.from_user.id, source=key)
+            return
+        _inputs[(callback.message.chat.id, callback.from_user.id)] = SearchInput(source=key)
+        prompt = 'Введи название работы. /cancel — отменить.'
+        if source.filters:
+            fields = '\n'.join(f'{label}=' + ('да' if not field else 'значение') for label, field in source.filters)
+            prompt += f'\n\nМожно добавить фильтры отдельными строками:\n{fields}'
+        await callback.answer()
+        await callback.message.answer(prompt)
+
+    @router.message(_search_input)
+    async def search(message, analytics_store, download_queues):
+        session = clear_search(message)
+        if session is None:
+            return
+        user_id = message.from_user.id
+        if not await has_subscription(analytics_store, user_id):
+            await message.answer('Поиск доступен по подписке. Подробнее в /subscribe.')
+            return
+        title, *filter_lines = (message.text.strip().splitlines() or [''])
+        source = SEARCH_SOURCES.get(session.source)
+        labels = {label.casefold(): label for label, _ in source.filters} if source else {}
+        for line in filter_lines:
+            key, equal, value = line.partition('=')
+            label = labels.get(key.strip().casefold())
+            if not equal or not label or not 1 <= len(value.strip()) <= 120:
+                _inputs[(message.chat.id, user_id)] = session
+                await message.answer('Проверь строки фильтров и отправь запрос ещё раз.')
+                return
+            session.filters[label] = value.strip()
+        title = title.strip()
+        if not 1 <= len(title) <= 160:
+            _inputs[(message.chat.id, user_id)] = session
+            await message.answer('Введи название длиной от 1 до 160 символов.')
+            return
+        try:
+            if session.author:
+                origin = session.author
+                works = WorkList(f'{origin.title} · {title}', origin.url, tuple(
+                    work for work in origin.works if title.casefold() in work.title.casefold()), origin.complete)
+            else:
+                works = await download_queues.run_preview(
+                    lambda: run_worker(search_works, source, title, session.filters), user_id=user_id)
+            await _show(message, user_id, works, premium_only=True)
+        except (DiscoveryError, ResourceLimitError, QueueFullError) as error:
+            await message.answer(escape(str(error)))
+
+    @router.callback_query(F.data.startswith('works:'))
+    async def choose(callback, analytics_store, ficbook_client, admin_chat_id, alert_bot,
+                     download_queues, premium_queue_user_ids):
+        action = callback.data.split(':')
+        if len(action) != 4 or not action[3].isascii() or not action[3].isdigit():
+            await callback.answer()
+            return
+        _, token, operation, number = action
+        index = int(number)
+        view = _views.get(token)
+        if (view is None or not isinstance(callback.message, Message) or view.chat_id != callback.message.chat.id
+                or view.user_id != callback.from_user.id):
+            await callback.answer('Этот список недоступен. Открой его заново.', show_alert=True)
+            return
+        premium = await has_subscription(analytics_store, view.user_id)
+        if (view.premium_only or operation == 'find') and not premium:
+            await callback.answer('Поиск доступен по подписке.', show_alert=True)
+            return
+        if operation == 'page' and index * PAGE_SIZE < len(view.works.works):
+            text, markup = _page(view, token, index, premium)
+            await callback.answer()
+            await callback.message.edit_text(text, reply_markup=markup,
+                                             link_preview_options=LinkPreviewOptions(is_disabled=True))
+        elif operation == 'find' and view.author:
+            clear_form(callback.message.model_copy(update={'from_user': callback.from_user}))
+            _inputs[(view.chat_id, view.user_id)] = SearchInput(author=view.works)
+            await callback.answer()
+            await callback.message.answer('Введи название работы этого автора. /cancel — отменить.')
+        elif (operation == 'all' and view.author and view.works.works
+              or operation == 'get' and index < len(view.works.works)):
+            await callback.answer()
+            message = callback.message.model_copy(update={'from_user': callback.from_user}).as_(callback.bot)
+            args = (message, ficbook_client, admin_chat_id, alert_bot, analytics_store,
+                    download_queues, premium_queue_user_ids)
+            if operation == 'all':
+                await download_batch(*args, work_list=view.works)
+            else:
+                await download(*args, work=view.works.works[index])
+        else:
+            await callback.answer('Кнопка устарела.', show_alert=True)

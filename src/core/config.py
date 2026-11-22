@@ -53,13 +53,18 @@ def load_settings() -> Settings:
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
         raise RuntimeError("BOT_TOKEN is required")
+    backup_login = os.getenv("FICBOOK_ACCOUNT_2_LOGIN", "").strip()
+    backup_password = os.getenv("FICBOOK_ACCOUNT_2_PASSWORD", "").strip()
+    if not (backup_login or backup_password):
+        backup_login = os.getenv("FICBOOK_BACKUP_LOGIN", "").strip()
+        backup_password = os.getenv("FICBOOK_BACKUP_PASSWORD", "").strip()
     return Settings(
         bot_token=token,
         alert_bot_token=os.getenv("ALERT_BOT_TOKEN", "").strip(),
         ficbook_login=os.getenv("FICBOOK_LOGIN", "").strip(),
         ficbook_password=os.getenv("FICBOOK_PASSWORD", "").strip(),
-        ficbook_backup_login=os.getenv("FICBOOK_BACKUP_LOGIN", "").strip(),
-        ficbook_backup_password=os.getenv("FICBOOK_BACKUP_PASSWORD", "").strip(),
+        ficbook_backup_login=backup_login,
+        ficbook_backup_password=backup_password,
         ficbook_account_3_login=os.getenv("FICBOOK_ACCOUNT_3_LOGIN", "").strip(),
         ficbook_account_3_password=os.getenv("FICBOOK_ACCOUNT_3_PASSWORD", "").strip(),
         ficbook_account_4_login=os.getenv("FICBOOK_ACCOUNT_4_LOGIN", "").strip(),

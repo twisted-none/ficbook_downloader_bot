@@ -112,8 +112,7 @@ docker compose up --build -d
 - `BOT_TOKEN` — токен Telegram-бота
 - `FICBOOK_LOGIN` — логин Ficbook для `18+`
 - `FICBOOK_PASSWORD` — пароль Ficbook для `18+`
-- `FICBOOK_BACKUP_LOGIN` — запасной логин Ficbook для повторной попытки при `429`
-- `FICBOOK_BACKUP_PASSWORD` — пароль запасного Ficbook-аккаунта
+- `FICBOOK_ACCOUNT_2_LOGIN`, `FICBOOK_ACCOUNT_2_PASSWORD` — второй Ficbook-аккаунт. Если оба поля пустые, бот читает прежнюю пару `FICBOOK_BACKUP_LOGIN`, `FICBOOK_BACKUP_PASSWORD`.
 - `FICBOOK_ACCOUNT_3_LOGIN`, `FICBOOK_ACCOUNT_3_PASSWORD` — третий Ficbook-аккаунт
 - `FICBOOK_ACCOUNT_4_LOGIN`, `FICBOOK_ACCOUNT_4_PASSWORD` — четвёртый Ficbook-аккаунт
 - `FICBOOK_ACCOUNT_5_LOGIN`, `FICBOOK_ACCOUNT_5_PASSWORD` — пятый Ficbook-аккаунт

@@ -64,7 +64,7 @@ class _NoRedirect(HTTPRedirectHandler):
         raise BrowserDownloadError('Браузерный сервис вернул неожиданный ответ.')
 
 
-def probe_browser_status():
+def probe_browser_status(*, propagate_rate_limit: bool = False):
     from src.sources.ao3_status import AO3SiteStatus
     endpoint = os.getenv('AO3_BROWSER_URL', '').rstrip('/')
     if endpoint not in {'http://ao3-browser:8000', 'http://127.0.0.1:18080'}:
@@ -79,7 +79,10 @@ def probe_browser_status():
         return AO3SiteStatus.AVAILABLE if data.get('status') == 'available' else AO3SiteStatus.UNKNOWN
     except HTTPError as error:
         code = error.code
+        limited = AO3RateLimitError(error.headers or {}) if code == 429 and propagate_rate_limit else None
         error.close()
+        if limited is not None:
+            raise limited from error
         return AO3SiteStatus.MAINTENANCE if code == 409 else AO3SiteStatus.UNKNOWN
     except Exception:
         return AO3SiteStatus.UNKNOWN
@@ -227,8 +230,16 @@ def download_browser_work(url, progress=None, chapter_numbers=None, *, preview=F
     logger.info('AO3 browser recovered work %s with %s chapters via %s', work_id(url), len(story.chapters),
                 'Download' if bundle['download'] else 'full-work page')
     if preview:
+        soup = BeautifulSoup(bundle['page'], 'lxml')
+        chapter_ids = []
+        for option in soup.select('select#selected_id option[value]'):
+            number = re.fullmatch(r'(?:.*/chapters/)?([1-9][0-9]*)', option['value'])
+            if number:
+                chapter_ids.append(f'{story.source_url}/chapters/{number[1]}')
+        links = chapter_ids if len(chapter_ids) == len(story.chapters) else [c.source_url for c in story.chapters]
         return StoryPreview(story.title, story.author, story.source_url,
-                            [ChapterPreview(i, chapter.title) for i, chapter in enumerate(story.chapters, 1)])
+                            [ChapterPreview(i, chapter.title, links[i - 1])
+                             for i, chapter in enumerate(story.chapters, 1)], status=story.status)
     if progress:
         progress(f'Скачиваю главы: {len(story.chapters)}/{len(story.chapters)}')
     return story

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from math import ceil
 from time import monotonic
 from threading import Lock
 from typing import Any, TypeVar
 
-from src.sources.registry import site_key
 from src.core.site_recovery import SiteRecovery
+from src.sources.ao3_status import AO3RateLimitError
+from src.sources.registry import site_key
 from src.storage.download_jobs import DownloadJobs
 
 T = TypeVar("T")
@@ -17,12 +20,20 @@ JOB_SECONDS = 120.0
 REGULAR_PRIORITY = 0
 FAILOVER_PRIORITY = 1
 PREMIUM_PRIORITY = 2
+BATCH_LIMIT = 25
+AO3_INITIAL_COOLDOWN = 300
+AO3_MAX_FALLBACK_COOLDOWN = 3600
+logger = logging.getLogger(__name__)
 QueueCallback = Callable[["QueueEstimate"], Awaitable[None]]
 StartedCallback = Callable[[], Awaitable[None]]
 
 
 class QueueFullError(Exception):
     """The configured admission limit has been reached."""
+
+
+class AO3ReadPausedError(Exception):
+    """An interactive request or health check should wait for the download queue."""
 
 
 class QueueCapacity:
@@ -47,7 +58,8 @@ class _Ticket:
 class SiteScheduler:
     """One fair turn shared by all account queues for a site."""
 
-    def __init__(self, capacity: QueueCapacity | None = None, *, slots: int = 1) -> None:
+    def __init__(self, capacity: QueueCapacity | None = None, *, slots: int = 1,
+                 premium_turns: bool = False) -> None:
         self.capacity = capacity or QueueCapacity()
         self.waiting: list[_Ticket] = []
         self.last_user: object | None = None
@@ -57,14 +69,26 @@ class SiteScheduler:
         self.round_open = True
         self.slots = slots
         self.active: dict[object, float] = {}
+        self.premium_turns = premium_turns
+
+    def _tier(self, tickets: list[_Ticket]) -> list[_Ticket]:
+        if self.premium_turns:
+            premium = [ticket for ticket in tickets if ticket.priority == PREMIUM_PRIORITY]
+            if premium:
+                return premium
+        return tickets
+
+    def _turn_limit(self, tickets: list[_Ticket]) -> int:
+        return BATCH_LIMIT if self.premium_turns and any(t.priority == PREMIUM_PRIORITY for t in tickets) else 5
 
     @staticmethod
     def _pick(waiting: list[_Ticket], last_user: object | None, streak: int,
-              served: set[object], round_users: set[object], round_open: bool) -> _Ticket | None:
+              served: set[object], round_users: set[object], round_open: bool,
+              limit: int = 5) -> _Ticket | None:
         if not waiting:
             return None
         users = {ticket.user for ticket in waiting}
-        if last_user in users and (streak < 5 or len(users) == 1):
+        if last_user in users and (streak < limit or len(users) == 1):
             chosen = last_user
         else:
             if round_open:
@@ -83,9 +107,10 @@ class SiteScheduler:
         return next(ticket for ticket in waiting if ticket.user == chosen)
 
     def next_ticket(self) -> _Ticket | None:
-        ready = [item for item in self.waiting if item.ready]
+        ready = self._tier([item for item in self.waiting if item.ready])
+        limit = self._turn_limit(ready)
         ticket = self._pick(ready, self.last_user, self.streak, self.served,
-                            self.round_users, self.round_open)
+                            self.round_users, self.round_open, limit)
         if ticket is None:
             return None
         available = [item for item in ready if item.queue._active_token is None]
@@ -94,7 +119,7 @@ class SiteScheduler:
             return preferred
         # A busy account must not idle other accounts. The last user still
         # cannot exceed five starts while a different ready user is waiting.
-        if self.streak >= 5 and any(item.user != self.last_user for item in ready):
+        if self.streak >= limit and any(item.user != self.last_user for item in ready):
             available = [item for item in available if item.user != self.last_user]
         if not available:
             return None
@@ -114,7 +139,7 @@ class SiteScheduler:
             self.last_user = ticket.user
             self.streak = 0
         if not ticket.continuation:
-            self.streak = min(5, self.streak + 1)
+            self.streak = min(self._turn_limit([ticket]), self.streak + 1)
         self.served.add(ticket.user)
         self.round_users.add(ticket.user)
         # Remember the whole round, including users whose pending queue drained.
@@ -133,7 +158,9 @@ class SiteScheduler:
         round_users, round_open = set(self.round_users), self.round_open
         result = []
         while groups:
-            ticket = self._pick(list(representatives.values()), user, streak, served, round_users, round_open)
+            eligible = self._tier(list(representatives.values()))
+            limit = self._turn_limit(eligible)
+            ticket = self._pick(eligible, user, streak, served, round_users, round_open, limit)
             assert ticket is not None
             if user is not None and ticket.user != user:
                 round_open = False
@@ -144,9 +171,9 @@ class SiteScheduler:
             tickets = groups[user]
             while tickets:
                 item = tickets.popleft()
-                streak = min(5, streak + int(not item.continuation))
+                streak = min(limit, streak + int(not item.continuation))
                 result.append(item.token)
-                if streak >= 5 and len(groups) > 1:
+                if streak >= limit and len(eligible) > 1:
                     break
             if tickets:
                 representatives[user].priority = max(item.priority for item in tickets)
@@ -341,7 +368,7 @@ class DownloadQueuePool:
         self._accounts = ficbook_accounts or (None,)
         self._capacity = QueueCapacity(max_jobs, max_active)
         self._preview_scheduler = SiteScheduler(QueueCapacity(min(max_jobs, 50), min(max_active, 2)), slots=2)
-        ficbook_scheduler = SiteScheduler(self._capacity, slots=len(self._accounts))
+        ficbook_scheduler = SiteScheduler(self._capacity, slots=len(self._accounts), premium_turns=True)
         self._ficbook_queues = tuple(
             DownloadQueue(min_start_interval=self._min_start_interval, scheduler=ficbook_scheduler)
             for _ in self._accounts
@@ -356,6 +383,7 @@ class DownloadQueuePool:
         self.ao3_recovery = SiteRecovery(interval=300)
         self.ao3_request_lock = asyncio.Lock()
         self.ao3_retry_at = 0.0
+        self._ao3_fallback_cooldown = AO3_INITIAL_COOLDOWN
         self.saved_jobs: DownloadJobs | None = None
 
     async def counts_by_site(self) -> dict[str, tuple[int, int]]:
@@ -370,7 +398,7 @@ class DownloadQueuePool:
             queue = self._site_queues.setdefault(
                 key,
                 DownloadQueue(min_start_interval=self._min_start_interval,
-                              scheduler=SiteScheduler(self._capacity)),
+                              scheduler=SiteScheduler(self._capacity, premium_turns=key != 'archiveofourown.org')),
             )
             return QueueAssignment(key, queue)
         with self._assignment_lock:
@@ -408,6 +436,43 @@ class DownloadQueuePool:
     async def run_preview(self, job: Callable[[], Awaitable[T]], *, user_id: int | None = None) -> T:
         queue = DownloadQueue(scheduler=self._preview_scheduler)
         return await queue.run(job, user_id=user_id)
+
+    def record_ao3_rate_limit(self, retry_after: float | None, *, now: float | None = None) -> int:
+        delay = retry_after
+        if delay is None:
+            delay = self._ao3_fallback_cooldown
+            self._ao3_fallback_cooldown = min(delay * 2, AO3_MAX_FALLBACK_COOLDOWN)
+        start = monotonic() if now is None else now
+        self.ao3_retry_at = max(self.ao3_retry_at, start + max(1, delay))
+        seconds = ceil(self.ao3_retry_at - start)
+        logger.warning('ao3_rate_limit cooldown_seconds=%s retry_after_present=%s', seconds, retry_after is not None)
+        return seconds
+
+    def clear_ao3_rate_limit(self) -> None:
+        self.ao3_retry_at = 0.0
+        self._ao3_fallback_cooldown = AO3_INITIAL_COOLDOWN
+
+    def _check_ao3_read(self, *, probing: bool) -> None:
+        remaining = self.ao3_retry_at - monotonic()
+        if remaining > 0:
+            raise AO3ReadPausedError(f'AO3 ограничил запросы. Попробуй примерно через {ceil(remaining / 60)} мин.')
+        if not probing and self.is_site_unavailable('archiveofourown.org'):
+            raise AO3ReadPausedError('На AO3 технические работы. Попробуй позже.')
+
+    async def run_ao3_read(self, job: Callable[[], Awaitable[T]], *, probing: bool = False) -> T:
+        self._check_ao3_read(probing=probing)
+        if self.ao3_request_lock.locked():
+            raise AO3ReadPausedError('Бот уже обращается к AO3. Попробуй чуть позже.')
+        async with self.ao3_request_lock:
+            self._check_ao3_read(probing=probing)
+            try:
+                result = await job()
+            except AO3RateLimitError as error:
+                delay = self.record_ao3_rate_limit(error.retry_after)
+                raise AO3ReadPausedError(f'AO3 ограничил запросы. Попробуй примерно через {ceil(delay / 60)} мин.') from error
+            if not probing:
+                self.clear_ao3_rate_limit()
+            return result
 
     def mark_site_unavailable(self, key: str) -> None:
         with self._site_state_lock:

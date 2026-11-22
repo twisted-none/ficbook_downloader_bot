@@ -26,6 +26,7 @@ class Chapter:
 class ChapterPreview:
     index: int
     title: str
+    source_id: str = field(default='', compare=False)
 
 
 @dataclass(slots=True)
@@ -41,6 +42,7 @@ class StoryPreview:
     author: str
     source_url: str
     chapters: list[ChapterPreview] = field(default_factory=list)
+    status: str = field(default='', compare=False)
 
 
 @dataclass(slots=True)

@@ -13,6 +13,7 @@ from src.sources.registry import (
     SUPPORTED_HOST_MARKERS, is_ficbook_collection_url, is_ficbook_url_missing_work_id, is_supported_story_url,
 )
 from src.sources.safe_http import is_public_address
+from src.sources.discovery import ficbook_author_url
 
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_HOPS = 4
@@ -56,7 +57,7 @@ def extract_download_url(text: str) -> str | None:
     for chunk in text.split():
         candidate = chunk.strip("()[]<>,.!?\"'")
         try:
-            if (is_google_share_url(candidate) or is_ficbook_collection_url(candidate)
+            if (is_google_share_url(candidate) or is_ficbook_collection_url(candidate) or ficbook_author_url(candidate)
                     or is_ficbook_url_missing_work_id(candidate) or is_supported_story_url(candidate)):
                 return candidate
         except ValueError:

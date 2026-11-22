@@ -68,6 +68,8 @@ def _probe_http_status() -> AO3SiteStatus:
             session.mount('https://', AO3Adapter(max_retries=0))
             response = session.get('https://archiveofourown.org/', timeout=(8, 20))
             try:
+                if response.status_code == 429:
+                    raise AO3RateLimitError(response.headers)
                 if is_maintenance(response.content):
                     return AO3SiteStatus.MAINTENANCE
                 soup = BeautifulSoup(response.content, 'lxml')
@@ -81,16 +83,23 @@ def _probe_http_status() -> AO3SiteStatus:
                 return AO3SiteStatus.UNKNOWN
             finally:
                 response.close()
+    except AO3RateLimitError:
+        raise
     except Exception as error:
         logger.warning('ao3_status_probe_failed type=%s', type(error).__name__)
         return AO3SiteStatus.UNKNOWN
 
 
-def probe_status() -> AO3SiteStatus:
-    result = _probe_http_status()
-    if result in {AO3SiteStatus.UNKNOWN, AO3SiteStatus.CHALLENGED} and os.getenv('AO3_BROWSER_URL'):
-        from src.sources.ao3_browser import probe_browser_status
-        browser_result = probe_browser_status()
-        if browser_result is not AO3SiteStatus.UNKNOWN:
-            return browser_result
+def probe_status(*, propagate_rate_limit: bool = False) -> AO3SiteStatus:
+    try:
+        result = _probe_http_status()
+        if result in {AO3SiteStatus.UNKNOWN, AO3SiteStatus.CHALLENGED} and os.getenv('AO3_BROWSER_URL'):
+            from src.sources.ao3_browser import probe_browser_status
+            browser_result = probe_browser_status(propagate_rate_limit=True)
+            if browser_result is not AO3SiteStatus.UNKNOWN:
+                return browser_result
+    except AO3RateLimitError:
+        if propagate_rate_limit:
+            raise
+        return AO3SiteStatus.UNKNOWN
     return result

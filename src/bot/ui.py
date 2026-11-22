@@ -13,6 +13,8 @@ from aiogram.types import (
 )
 
 from src.bot.types import SettingsDraft, SettingsSession
+from src.bot.subscriptions import DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, search_keyboard_users
+from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
 from src.exporters.formats import ALLOWED_FORMATS
 
 CHAPTER_DOWNLOAD_RE = re.compile(r"Скачиваю главы: (?P<current>\d+)/(?P<total>\d+)")
@@ -30,12 +32,23 @@ WELCOME_TEXT = "\n".join(
         "🆘 Если что-то пошло не так, напиши в поддержку через /help.",
         "",
         "Пришли ссылку, и начнем.",
+        "На Ficbook можно прислать ссылку на профиль автора и выбрать работы из списка.",
+        "",
+        "⭐ Хочешь узнать о подписке? Нажми «Подписка» в меню внизу.",
+        "",
+        "📢 <b>Новости и обновления бота</b>",
+        'Новые функции, исправления и важные объявления публикую в '
+        '<a href="https://t.me/ficbook_downloader_bot_updates">канале обновлений</a>.',
     ]
 )
 
 
-def main_keyboard(*, is_admin: bool = False) -> ReplyKeyboardMarkup:
-    keyboard = [[KeyboardButton(text="/settings"), KeyboardButton(text="/help")]]
+def main_keyboard(*, is_admin: bool = False, has_search: bool = False) -> ReplyKeyboardMarkup:
+    keyboard = [[KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="🆘 Поддержка")],
+                [KeyboardButton(text=SUBSCRIBE_BUTTON), KeyboardButton(text=DONATE_BUTTON)]]
+    if has_search:
+        keyboard.insert(0, [KeyboardButton(text=SEARCH_BUTTON)])
+        keyboard.insert(1, [KeyboardButton(text=FOLLOW_BUTTON), KeyboardButton(text=FOLLOWING_BUTTON)])
     if is_admin:
         keyboard.append([KeyboardButton(text="/broadcast"), KeyboardButton(text="/queue")])
         keyboard.append([KeyboardButton(text="/stop"), KeyboardButton(text="/resume")])
@@ -43,11 +56,11 @@ def main_keyboard(*, is_admin: bool = False) -> ReplyKeyboardMarkup:
 
 
 def main_keyboard_for_message(message: Message, admin_chat_id: int | None) -> ReplyKeyboardMarkup:
-    return main_keyboard(is_admin=_is_admin_user(message.from_user.id if message.from_user else None, admin_chat_id))
+    return main_keyboard_for_user(message.from_user.id if message.from_user else None, admin_chat_id)
 
 
-def main_keyboard_for_user(user_id: int, admin_chat_id: int | None) -> ReplyKeyboardMarkup:
-    return main_keyboard(is_admin=_is_admin_user(user_id, admin_chat_id))
+def main_keyboard_for_user(user_id: int | None, admin_chat_id: int | None) -> ReplyKeyboardMarkup:
+    return main_keyboard(is_admin=_is_admin_user(user_id, admin_chat_id), has_search=user_id in search_keyboard_users)
 
 
 def cancel_keyboard() -> ReplyKeyboardMarkup:

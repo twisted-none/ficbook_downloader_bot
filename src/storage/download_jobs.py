@@ -8,8 +8,14 @@ import json
 from pathlib import Path
 import sqlite3
 
+from src.storage.library import Library
+
 
 restoring_job: ContextVar[int | None] = ContextVar('restoring_job', default=None)
+
+
+class CollectionRetryExpired(LookupError):
+    pass
 
 
 @dataclass(slots=True)
@@ -24,6 +30,7 @@ class DownloadJobs:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch(mode=0o600, exist_ok=True)
         self.db = sqlite3.connect(path)
+        self.library = Library(self.db, bot_id)
         self.bot_id = bot_id
         self.capacity = capacity
         self.collection_capacity = collection_capacity
@@ -42,10 +49,14 @@ class DownloadJobs:
         self.generation = 0
         self.deferred: set[int] = set()
 
-    def add(self, payload: dict) -> SavedDownload:
+    def add(self, payload: dict, *, retry_token: str | None = None) -> SavedDownload:
         if len(self.entries) >= self.capacity:
             raise OverflowError('Persistent download queue is full')
         with self.db:
+            if retry_token:
+                identity = payload['message']
+                if not self.library.consume_retry(retry_token, identity['from_user']['id'], identity['chat']['id']):
+                    raise CollectionRetryExpired
             cursor = self.db.execute('INSERT INTO downloads (bot_id, payload) VALUES (?, ?)',
                                      (self.bot_id, json.dumps(payload)))
         entry = SavedDownload(cursor.lastrowid, payload)
@@ -59,8 +70,10 @@ class DownloadJobs:
                             (json.dumps(checkpoint), entry.id, self.bot_id))
         entry.checkpoint = checkpoint
 
-    def finish(self, entry: SavedDownload) -> None:
+    def finish(self, entry: SavedDownload, *, delivered: bool = False) -> None:
         with self.db:
+            if delivered and (follow := entry.payload.get('follow')):
+                self.library.record_delivery(entry.payload['message']['from_user']['id'], follow)
             self.db.execute('DELETE FROM downloads WHERE id = ? AND bot_id = ?', (entry.id, self.bot_id))
         self.entries.pop(entry.id, None)
         self.deferred.discard(entry.id)

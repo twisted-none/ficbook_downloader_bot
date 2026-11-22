@@ -552,7 +552,7 @@ class FicbookClient:
             adapter = adapters.getAdapter(config, normalized)
             story = self._get_story_metadata(adapter, normalized, get_cover=False)
             chapters = [
-                ChapterPreview(index=index, title=chapter["title"])
+                ChapterPreview(index=index, title=chapter["title"], source_id=chapter.get("url") or "")
                 for index, chapter in enumerate(adapter.get_chapters(), 1)
             ]
         except exceptions.AdultCheckRequired as exc:
@@ -576,6 +576,7 @@ class FicbookClient:
             author=story.getMetadata("author") or "unknown",
             source_url=normalized,
             chapters=chapters,
+            status=self._safe_text(story.getMetadata("status")),
         )
 
     def _zahleb_request(self, url: str, *, preview: bool = False,
@@ -701,7 +702,8 @@ class FicbookClient:
             adapter = self._adapter_for(normalized, account)
             story = self._get_story_metadata(adapter, normalized, get_cover=False)
             chapters = [
-                ChapterPreview(index=index, title=chapter.get("title") or f"Глава {index}")
+                ChapterPreview(index=index, title=chapter.get("title") or f"Глава {index}",
+                               source_id=chapter.get("url") or "")
                 for index, chapter in enumerate(adapter.get_chapters(), 1)
             ]
         except exceptions.AdultCheckRequired as exc:
@@ -722,11 +724,16 @@ class FicbookClient:
                 raise FicbookRateLimitError("Сайт временно ограничил запросы.", technical=repr(exc),
                                            retry_after=getattr(exc, 'retry_after', None)) from exc
             raise _friendly_preview_error(normalized, exc) from exc
+        if _site_key(normalized) == 'www.wattpad.com':
+            story_id = self._safe_text(story.getMetadata('storyId'))
+            if re.fullmatch(r'[1-9][0-9]*', story_id):
+                normalized = f'https://www.wattpad.com/story/{story_id}'
         return StoryPreview(
             title=story.getMetadata("title") or "fanfic",
             author=story.getMetadata("author") or "unknown",
             source_url=normalized,
             chapters=chapters,
+            status=self._safe_text(story.getMetadata("status")),
         )
 
     def _adapter_for(self, url: str, account: FicbookAccount) -> Any:
@@ -831,6 +838,7 @@ class FicbookClient:
             author=metadata["author"],
             source_url=normalized,
             chapters=self._hogwartsnet_chapter_previews(soup, normalized),
+            status=metadata["status"],
         )
 
     def _hogwartsnet_opener(self, url: str, account: FicbookAccount) -> Any:
@@ -922,7 +930,7 @@ class FicbookClient:
         selector = soup.select_one("td.fichead_chapters select[name='chapter']")
         if selector:
             chapters = [
-                ChapterPreview(index=int(option.get("value")), title=self._tag_text(option))
+                ChapterPreview(index=int(option.get("value")), title=self._tag_text(option), source_id=option["value"])
                 for option in selector.find_all("option")
                 if self._safe_text(option.get("value")).isdigit()
             ]

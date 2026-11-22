@@ -5,6 +5,28 @@ from src.core.download_queue import DownloadQueue, DownloadQueuePool, PREMIUM_PR
 
 
 class FairQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_premium_users_take_twenty_five_turns_before_regular_jobs(self):
+        queue = DownloadQueuePool().for_url('https://ficbook.net/readfic/1')
+        release = asyncio.Event()
+        started = asyncio.Event()
+        order = []
+
+        async def job(user):
+            order.append(user)
+            started.set()
+            await release.wait()
+
+        tasks = []
+        for user, count, priority in ((1, 50, PREMIUM_PRIORITY), (2, 2, PREMIUM_PRIORITY), (3, 10, 0)):
+            for _ in range(count):
+                tasks.append(asyncio.create_task(queue.run(
+                    lambda user=user: job(user), user_id=user, priority_level=priority)))
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        self.assertEqual(order, [1] * 25 + [2] * 2 + [1] * 25 + [3] * 10)
+
     async def test_another_user_can_use_idle_account_before_current_turn_is_full(self):
         pool = DownloadQueuePool(ficbook_accounts=('one', 'two'))
         first = pool.assign('https://ficbook.net/readfic/1').queue

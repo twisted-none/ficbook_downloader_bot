@@ -4,10 +4,33 @@ from unittest.mock import Mock, patch
 from fanficfare.configurable import Configuration
 from fanficfare.fetchers import RequestsFetcher
 
+from src.core.config import load_settings
 from src.sources.ficbook import FicbookAccount, FicbookClient
 
 
 URL = 'https://ficbook.net/readfic/12531381'
+
+
+class FicbookAccountSettingsTests(unittest.TestCase):
+    def test_second_account_uses_new_pair_and_supports_legacy_pair(self):
+        from src.bot.app import _ficbook_accounts
+        legacy = {'FICBOOK_BACKUP_LOGIN': 'legacy-login', 'FICBOOK_BACKUP_PASSWORD': 'legacy-pass'}
+        new = {'FICBOOK_ACCOUNT_2_LOGIN': 'new-login', 'FICBOOK_ACCOUNT_2_PASSWORD': 'new-pass'}
+        for env, expected in ((legacy, FicbookAccount('legacy-login', 'legacy-pass')),
+                              (new, FicbookAccount('new-login', 'new-pass')),
+                              ({**legacy, **new}, FicbookAccount('new-login', 'new-pass'))):
+            with (self.subTest(selected=expected.login),
+                  patch('src.core.config.load_dotenv'),
+                  patch.dict('os.environ', {'BOT_TOKEN': 'test-token', **env}, clear=True)):
+                self.assertEqual(_ficbook_accounts(load_settings()), (expected,))
+
+    def test_incomplete_new_pair_does_not_take_legacy_password(self):
+        from src.bot.app import _ficbook_accounts
+        env = {'BOT_TOKEN': 'test-token', 'FICBOOK_ACCOUNT_2_LOGIN': 'new-login',
+               'FICBOOK_BACKUP_LOGIN': 'legacy-login', 'FICBOOK_BACKUP_PASSWORD': 'legacy-pass'}
+        with (patch('src.core.config.load_dotenv'), patch.dict('os.environ', env, clear=True),
+              self.assertRaisesRegex(RuntimeError, 'FICBOOK_ACCOUNT_2_LOGIN')):
+            _ficbook_accounts(load_settings())
 
 
 class FicbookNativeTransportTests(unittest.TestCase):

@@ -20,6 +20,7 @@ class BotUiTests(unittest.TestCase):
         self.assertIn("RanobeLIB", WELCOME_TEXT)
         self.assertIn("бесплатные книги Litnet", WELCOME_TEXT)
         self.assertIn("Платные книги Litnet бот не скачивает", WELCOME_TEXT)
+        self.assertIn("https://t.me/ficbook_downloader_bot_updates", WELCOME_TEXT)
 
     def test_queue_status_shows_position_without_total(self) -> None:
         text = queue_status(("fb2", "epub"), 3, 429 * 60)

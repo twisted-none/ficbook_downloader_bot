@@ -16,6 +16,7 @@ from src.exporters.formats import DEFAULT_FORMATS, normalize_formats
 from src.core.models import OPENING_PAGES
 from src.sources.registry import is_supported_story_url, normalize_url
 from src.storage.alert_retries import AlertRetryStore
+from src.storage.subscriptions import Subscriptions
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ class AnalyticsStore:
         self._settings_cache: OrderedDict[int, tuple[float, UserDownloadSettings]] = OrderedDict()
         self._settings_generation = 0
         self.alert_retries = AlertRetryStore(self._connect)
+        self.subscriptions = Subscriptions(self._connect)
         if initialize:
             try:
                 self._initialize()
@@ -392,6 +394,7 @@ class AnalyticsStore:
     def _initialize(self) -> None:
         with self.lock, self._connect() as db, db.transaction():
             self.alert_retries.initialize(db)
+            self.subscriptions.initialize(db)
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS bot_users (

@@ -12,7 +12,7 @@ import re
 import sqlite3
 from secrets import token_urlsafe
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -34,13 +34,18 @@ from aiogram.types import (
     Message,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
 )
 from aiogram.utils.chat_action import ChatActionSender
 
 from src.storage.analytics import AnalyticsStore, UserDownloadSettings, _public_story_url
 from src.storage.alert_retries import AlertRetry, AlertRetryStore
-from src.storage.download_jobs import DownloadJobs, restoring_job
+from src.storage.download_jobs import CollectionRetryExpired, DownloadJobs, restoring_job
 from src.bot.alert_redelivery import AlertRedelivery, Redelivery, RETRY_PREFIX, poll_bots, retry_keyboard
+from src.bot.subscriptions import has_subscription, register_subscription_handlers
+from src.bot.discovery import clear_search, register_discovery_handlers, show_author
+from src.bot.following import FollowDeliveryPaused, clear_follow_input, follow_loop, register_follow_handlers
+from src.sources.discovery import ficbook_author_url
 from src.bot.alert_relay import PREFIX as CARD_RETRY_PREFIX, relay_card_retry
 from src.bot.types import PendingChapterSelection, PendingSupportMessage, SettingsDraft, SettingsSession
 from src.bot.sessions import ExpiringDict, ExpiringSet
@@ -80,6 +85,7 @@ from src.bot.ui import (
 from src.core.chapter_selection import ChapterSelectionError, parse_chapter_selection
 from src.core.config import Settings
 from src.core.download_queue import (
+    AO3ReadPausedError,
     FAILOVER_PRIORITY,
     PREMIUM_PRIORITY,
     DownloadQueuePool,
@@ -145,6 +151,7 @@ class FailedCollection:
     user_id: int
     chat_id: int
     opening_page: str = 'default'
+    summary: str = ''
 
 
 _failed_collections: ExpiringDict[str, FailedCollection] = ExpiringDict(max_entries=1000)
@@ -461,11 +468,16 @@ def create_dispatcher(
     return dispatcher
 
 
-async def _expire_sessions() -> None:
+async def _expire_sessions(saved=None) -> None:
     while True:
         await asyncio.sleep(60)
         for store in _session_stores:
             store.expire()
+        if saved is not None:
+            try:
+                saved.library.prune_retries()
+            except sqlite3.Error:
+                logger.warning('Could not prune expired collection retries')
 
 
 @router.callback_query(F.data.startswith(RETRY_PREFIX))
@@ -485,10 +497,14 @@ async def on_card_alert_retry(callback: CallbackQuery) -> None:
 async def on_start(message: Message, analytics_store: AnalyticsStore, admin_chat_id: int | None) -> None:
     if message.from_user:
         await _record_user(analytics_store, message.from_user, started=True)
+        try:
+            await has_subscription(analytics_store, message.from_user.id)
+        except Exception:
+            logger.warning('Could not look up subscription for keyboard', exc_info=True)
     await message.answer(WELCOME_TEXT, reply_markup=_main_keyboard_for_message(message, admin_chat_id))
 
 
-@router.message(Command("help"))
+@router.message(Command("help") | (F.text == "🆘 Поддержка"))
 async def on_help(message: Message, admin_chat_id: int | None) -> None:
     if not message.from_user:
         return
@@ -503,7 +519,7 @@ async def on_help(message: Message, admin_chat_id: int | None) -> None:
     )
 
 
-@router.message(Command("settings"))
+@router.message(Command("settings") | (F.text == "⚙️ Настройки"))
 async def on_settings(message: Message, analytics_store: AnalyticsStore, admin_chat_id: int | None) -> None:
     if not message.from_user:
         return
@@ -628,7 +644,13 @@ async def on_resume_queue(message: Message, admin_chat_id: int | None, download_
 async def on_cancel(message: Message, admin_chat_id: int | None) -> None:
     if not message.from_user:
         return
-    cancelled = False
+    cancelled = clear_search(message) is not None
+    if cancelled:
+        await message.answer("Поиск отменён.", reply_markup=_main_keyboard_for_message(message, admin_chat_id))
+    if clear_follow_input(message) is not None:
+        await message.answer("Настройка отслеживания отменена.",
+                             reply_markup=_main_keyboard_for_message(message, admin_chat_id))
+        cancelled = True
     if _is_admin(message, admin_chat_id) and message.from_user.id in _broadcast_waiting:
         _broadcast_waiting.discard(message.from_user.id)
         await message.answer("Рассылка отменена.", reply_markup=_main_keyboard_for_message(message, admin_chat_id))
@@ -947,6 +969,9 @@ async def on_broadcast_text(message: Message, admin_chat_id: int | None, user_st
     )
 
 
+register_follow_handlers(router)
+
+
 @router.message(lambda message: message.from_user and (
     message.from_user.id in _chapter_waiting
     or (message.from_user.id, message.chat.id) in _chapter_preparing
@@ -1034,6 +1059,12 @@ async def on_link(
         except ShareLinkError as exc:
             await _replace_status_with_notice(message, initial_status, admin_chat_id, escape(str(exc)))
             return
+    author_url = ficbook_author_url(url)
+    if author_url and message.from_user:
+        await show_author(message, author_url, analytics_store, download_queues)
+        if initial_status is not None:
+            await _delete_chapter_status(initial_status)
+        return
     settings = (
         await _get_user_download_settings(analytics_store, message.from_user.id)
         if message.from_user
@@ -1080,6 +1111,28 @@ async def on_link(
         opening_page=opening_page,
         initial_status=initial_status,
     )
+
+
+register_subscription_handlers(router)
+
+
+async def _download_found_work(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work):
+    settings = await _get_user_download_settings(analytics, message.from_user.id)
+    await _process_download(message, client, admin_id, alert_bot, analytics, queues, work.url, settings.formats,
+                            priority_ids, cover_enabled=settings.cover_enabled, opening_page=settings.opening_page,
+                            known_title=work.title)
+
+
+async def _download_author_batch(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work_list):
+    settings = await _get_user_download_settings(analytics, message.from_user.id)
+    batch = FicbookCollection(work_list.title, work_list.url,
+                              tuple(work.url for work in work_list.works[:current_limits().max_collection_works]))
+    await _process_collection(message, client, admin_id, alert_bot, analytics, queues, work_list.url, settings.formats,
+                              priority_ids, cover_enabled=settings.cover_enabled, opening_page=settings.opening_page,
+                              retry_collection=batch)
+
+
+register_discovery_handlers(router, _download_found_work, _download_author_batch)
 
 
 @router.message(F.text)
@@ -1253,6 +1306,7 @@ async def _run_tracked(
     *, redelivery: Redelivery | None = None, saved_jobs: DownloadJobs | None = None,
     retry_collection: FicbookCollection | None = None,
     opening_page: str = 'default',
+    collection_retry_token: str | None = None,
 ) -> bool | None:
     user_id = message.from_user.id if message.from_user else message.chat.id
     key = download_key(user_id, message.chat.id, url, formats, cover_enabled, chapter_numbers, opening_page)
@@ -1299,7 +1353,7 @@ async def _run_tracked(
     job.parent = parent
     job.owner = asyncio.current_task()
     if saved_jobs is not None and parent is None and entry is None:
-        payload = dict(token=job.token, key=saved_key, kind=kind, url=normalize_collection_url(url) if kind == 'collection'
+        payload = dict(token=job.token, key=saved_key, kind=kind, url=normalize_collection_url(url) if is_ficbook_collection_url(url)
                        else normalize_url(url), formats=list(formats), cover_enabled=cover_enabled, opening_page=opening_page,
                        chapters=sorted(chapter_numbers) if chapter_numbers is not None else None,
                        message=message.model_dump(mode='json', exclude_none=True, include={
@@ -1311,7 +1365,12 @@ async def _run_tracked(
         if redelivery is not None:
             payload['alert'] = redelivery.alert
         try:
-            entry = saved_jobs.add(payload)
+            entry = (saved_jobs.add(payload, retry_token=collection_retry_token) if collection_retry_token
+                     else saved_jobs.add(payload))
+        except CollectionRetryExpired:
+            _jobs.release(job)
+            await _replace_status_with_notice(message, initial_status, None, 'Повтор уже запущен или срок кнопки истёк.')
+            return None
         except (OverflowError, sqlite3.Error) as error:
             _jobs.release(job)
             full = isinstance(error, OverflowError)
@@ -1361,7 +1420,10 @@ async def _run_tracked(
     try:
         result = await job.task
         if entry is not None and not (redelivery and redelivery.alert and redelivery.alert.get('queued')):
-            saved_jobs.finish(entry)
+            if not entry.payload.get('follow'):
+                saved_jobs.finish(entry)
+            elif result is not False or not entry.checkpoint.get('sent_formats'):
+                saved_jobs.finish(entry, delivered=result is True)
         return result
     except asyncio.CancelledError:
         if not job.cancel_requested:
@@ -1406,6 +1468,50 @@ async def on_cancel_download(callback: CallbackQuery, download_queues: DownloadQ
     await callback.answer('Отмена запрошена. Текущий запрос может завершиться по таймауту.')
 
 
+def _collection_retry(callback, download_queues, token):
+    if not isinstance(callback.message, Message):
+        return None
+    user_id, chat_id = callback.from_user.id, callback.message.chat.id
+    saved = getattr(download_queues, 'saved_jobs', None)
+    if saved is not None:
+        item = saved.library.retry(token, user_id, chat_id)
+        if item is None:
+            return None
+        source = callback.message.model_copy(update={'from_user': callback.from_user}).as_(callback.bot)
+        return FailedCollection(source, FicbookCollection(item['title'], item['url'], tuple(item['urls'])),
+                                tuple(item['formats']), item['cover_enabled'], user_id, chat_id,
+                                item['opening_page'], item['summary'])
+    item = _failed_collections.get(token)
+    return item if item and item.user_id == user_id and item.chat_id == chat_id else None
+
+
+def _collection_retry_page(summary, urls, token, page=0):
+    start = page * 8
+    links = [f'{i}. <a href="{escape(url, quote=True)}">Работа {escape(url.rstrip("/").rsplit("/", 1)[-1])}</a>'
+             for i, url in enumerate(urls[start:start + 8], start + 1)]
+    rows = [[InlineKeyboardButton(text='Повторить пропущенные', callback_data=f'collection:retry:{token}')]]
+    arrows = []
+    if page:
+        arrows.append(InlineKeyboardButton(text='←', callback_data=f'collection:failed:{token}:{page - 1}'))
+    if start + 8 < len(urls):
+        arrows.append(InlineKeyboardButton(text='→', callback_data=f'collection:failed:{token}:{page + 1}'))
+    if arrows:
+        rows.append(arrows)
+    return summary + '\n\nНе скачались\n' + '\n'.join(links), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith('collection:failed:'))
+async def on_collection_failures(callback: CallbackQuery, download_queues: DownloadQueuePool) -> None:
+    token, sep, page = (callback.data or '').removeprefix('collection:failed:').partition(':')
+    item = _collection_retry(callback, download_queues, token)
+    if not item or not sep or not re.fullmatch(r'[0-9]{1,4}', page) or int(page) * 8 >= len(item.collection.urls):
+        await callback.answer('Список уже недоступен.', show_alert=True)
+        return
+    await callback.answer()
+    text, markup = _collection_retry_page(item.summary, item.collection.urls, token, int(page))
+    await callback.message.edit_text(text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+
 @router.callback_query(F.data.startswith('collection:retry:'))
 async def on_retry_collection(
     callback: CallbackQuery, ficbook_client: FicbookClient, admin_chat_id: int | None,
@@ -1413,25 +1519,28 @@ async def on_retry_collection(
     premium_queue_user_ids: frozenset[int],
 ) -> None:
     token = (callback.data or '').removeprefix('collection:retry:')
-    pending = _failed_collections.get(token)
-    if (pending is None or callback.message is None or not isinstance(callback.message, Message)
-            or pending.user_id != callback.from_user.id or pending.chat_id != callback.message.chat.id):
+    pending = _collection_retry(callback, download_queues, token)
+    if pending is None:
         await callback.answer('Повтор недоступен или срок действия кнопки истёк.', show_alert=True)
         return
     if pending.user_id in _collection_users:
         await callback.answer('Сначала дождись завершения текущего сборника.', show_alert=True)
         return
     # Consume before the first await: repeated presses must not start another batch.
-    _failed_collections.pop(token, None)
+    durable = getattr(download_queues, 'saved_jobs', None) is not None
+    if not durable:
+        _failed_collections.pop(token, None)
     try:
         await callback.answer('Повторяю только неудачные работы.')
     except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter):
-        _failed_collections[token] = pending
+        if not durable:
+            _failed_collections[token] = pending
         raise
     await _process_collection(
         pending.message, ficbook_client, admin_chat_id, alert_bot, analytics_store, download_queues,
         pending.collection.source_url, pending.formats, premium_queue_user_ids,
         cover_enabled=pending.cover_enabled, retry_collection=pending.collection, opening_page=pending.opening_page,
+        collection_retry_token=token if durable else None,
     )
 
 
@@ -1441,6 +1550,7 @@ async def _process_collection(
     formats: tuple[str, ...], premium_queue_user_ids: frozenset[int], *, cover_enabled: bool = True,
     initial_status: Message | None = None, retry_collection: FicbookCollection | None = None,
     opening_page: str = 'default',
+    collection_retry_token: str | None = None,
 ) -> None:
     await _run_tracked(
         message, url, formats, cover_enabled, None, 'collection', initial_status,
@@ -1451,6 +1561,7 @@ async def _process_collection(
             opening_page=opening_page,
         ), saved_jobs=getattr(download_queues, 'saved_jobs', None), retry_collection=retry_collection,
         opening_page=opening_page,
+        collection_retry_token=collection_retry_token,
     )
 
 
@@ -1548,18 +1659,23 @@ async def _process_collection_impl(
         if job is not None:
             job.cancel_allowed = False
         if failed:
-            token = token_urlsafe(9)
-            _failed_collections[token] = FailedCollection(
-                message, FicbookCollection(collection.title, url, tuple(failed)), formats,
-                cover_enabled, user_id, message.chat.id, opening_page,
-            )
+            token = job.token if saved is not None and job is not None else token_urlsafe(9)
+            if saved is not None:
+                saved.library.save_retry(token, user_id, message.chat.id, {
+                    'title': collection.title, 'url': url, 'urls': failed, 'formats': formats,
+                    'cover_enabled': cover_enabled, 'opening_page': opening_page, 'summary': summary,
+                }, 30)
+            else:
+                _failed_collections[token] = FailedCollection(
+                    message, FicbookCollection(collection.title, url, tuple(failed)), formats,
+                    cover_enabled, user_id, message.chat.id, opening_page, summary,
+                )
             try:
                 await status.delete()
             except (TelegramBadRequest, TelegramNetworkError, TelegramServerError, TelegramRetryAfter):
                 logger.debug('Could not remove completed collection status')
-            await message.answer(summary, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text='Повторить неудачные', callback_data=f'collection:retry:{token}'),
-            ]]))
+            text, markup = _collection_retry_page(summary, failed, token)
+            await message.answer(text, reply_markup=markup)
         else:
             await _replace_status_with_notice(message, status, admin_chat_id, summary)
     except asyncio.CancelledError:
@@ -1635,15 +1751,21 @@ async def _process_download_impl(
     known_title: str = '',
     redelivery: Redelivery | None = None,
     opening_page: str = 'default',
-) -> bool:
+) -> bool | None:
     job = current_job.get()
     root_job = (job.parent or job) if job else None
     entry = root_job.saved if root_job else None
     saved = getattr(download_queues, 'saved_jobs', None)
+    follow = entry.payload.get('follow') if entry else None
     sent_formats = set(entry.checkpoint.get('sent_formats', ())) if entry else set()
     if redelivery is None and set(formats) <= sent_formats:
         return True
     priority = _is_priority_download_user(message, premium_queue_user_ids)
+    if not priority and message.from_user:
+        try:
+            priority = await has_subscription(analytics_store, message.from_user.id)
+        except Exception:
+            logger.warning('Could not look up download priority', exc_info=True)
     assignment = download_queues.assign(url)
     status: Message | None = initial_status if redelivery is None else None
     progress = ProgressMessage(status, min_interval=5.0)
@@ -1651,6 +1773,14 @@ async def _process_download_impl(
     progress_state.set_title(known_title)
     download_id = None
     delivered = False
+
+    async def ensure_follow_is_active() -> None:
+        if follow:
+            user_id = message.from_user.id
+            subscribed = await has_subscription(analytics_store, user_id)
+            row = saved.library.follow(follow['id'], user_id)
+            if not subscribed or row is None or row['paused']:
+                raise FollowDeliveryPaused
 
     async def report_failure(text: str, *, as_error: bool = False, admin_notified: bool = True,
                              support: bool = True, error: Exception | None = None) -> None:
@@ -1741,6 +1871,7 @@ async def _process_download_impl(
                         _active_progress_updater(active_progress, progress_state, formats)
                     )
                     try:
+                        await ensure_follow_is_active()
                         action = (ChatActionSender.upload_document(bot=message.bot, chat_id=message.chat.id)
                                   if redelivery is None else nullcontext())
                         async with action:
@@ -1781,6 +1912,7 @@ async def _process_download_impl(
                         state=progress_state,
                     ))
                     progress_state.start_attempt()
+                await ensure_follow_is_active()
                 if not cover_enabled:
                     story.cover = None
                 story = replace(story, opening_page=opening_page)
@@ -1878,6 +2010,15 @@ async def _process_download_impl(
                 failover = True
         return True
 
+    except FollowDeliveryPaused:
+        await _discard_download(analytics_store, download_id)
+        if status is not None:
+            try:
+                await status.delete()
+            except (TelegramBadRequest, TelegramNetworkError, TelegramServerError, TelegramRetryAfter,
+                    TelegramForbiddenError):
+                logger.debug('Could not remove paused follow download status')
+        return None
     except asyncio.CancelledError:
         if not delivered:
             await _discard_download(analytics_store, download_id)
@@ -2061,11 +2202,9 @@ async def _run_ao3_request(queues, operation, progress, formats, *, state=None):
             try:
                 result = await operation()
             except FicbookRateLimitError as error:
-                delay = error.retry_after or 300
-                queues.ao3_retry_at = monotonic() + max(1, delay)
-                logger.warning('ao3_rate_limit cooldown_seconds=%s', max(1, delay))
+                queues.record_ao3_rate_limit(error.retry_after, now=monotonic())
                 continue
-            queues.ao3_retry_at = 0.0
+            queues.clear_ao3_rate_limit()
             return result
     finally:
         queues.ao3_request_lock.release()
@@ -2076,7 +2215,11 @@ async def _wait_for_ao3_recovery(queues, progress, formats, *, state=None):
     await progress.start_phase(state.with_identity(waiting) if state else waiting, thread_updates=False)
 
     async def probe():
-        result = await run_worker(probe_ao3_status)
+        try:
+            result = await queues.run_ao3_read(lambda: run_worker(probe_ao3_status, propagate_rate_limit=True),
+                                               probing=True)
+        except AO3ReadPausedError:
+            return False
         logger.info('ao3_recovery_probe status=%s', result.value)
         if result is AO3SiteStatus.AVAILABLE:
             queues.mark_site_available('archiveofourown.org')
@@ -2194,7 +2337,7 @@ def _safe_name(title: str) -> str:
 def _ficbook_accounts(settings: Settings) -> tuple[FicbookAccount, ...]:
     pairs = (
         (settings.ficbook_login, settings.ficbook_password, "FICBOOK_LOGIN"),
-        (settings.ficbook_backup_login, settings.ficbook_backup_password, "FICBOOK_BACKUP_LOGIN"),
+        (settings.ficbook_backup_login, settings.ficbook_backup_password, "FICBOOK_ACCOUNT_2_LOGIN"),
         (settings.ficbook_account_3_login, settings.ficbook_account_3_password, "FICBOOK_ACCOUNT_3_LOGIN"),
         (settings.ficbook_account_4_login, settings.ficbook_account_4_password, "FICBOOK_ACCOUNT_4_LOGIN"),
         (settings.ficbook_account_5_login, settings.ficbook_account_5_password, "FICBOOK_ACCOUNT_5_LOGIN"),
@@ -2255,19 +2398,20 @@ async def run_bot(settings: Settings) -> None:
         max_jobs=limits.max_queue_jobs,
         max_active=limits.max_active_jobs,
     )
+    client = FicbookClient(
+        accounts=ficbook_accounts,
+        site_accounts=_site_accounts(settings),
+        request_delay=settings.ficbook_request_delay_seconds,
+        retry_attempts=settings.ficbook_retry_attempts,
+        retry_base_delay=settings.ficbook_retry_base_delay_seconds,
+        retry_max_delay=settings.ficbook_retry_max_delay_seconds,
+        litnet_login=settings.litnet_login,
+        litnet_password=settings.litnet_password,
+        ranobelib_login=settings.ranobelib_login,
+        ranobelib_password=settings.ranobelib_password,
+    )
     dispatcher = create_dispatcher(
-        FicbookClient(
-            accounts=ficbook_accounts,
-            site_accounts=_site_accounts(settings),
-            request_delay=settings.ficbook_request_delay_seconds,
-            retry_attempts=settings.ficbook_retry_attempts,
-            retry_base_delay=settings.ficbook_retry_base_delay_seconds,
-            retry_max_delay=settings.ficbook_retry_max_delay_seconds,
-            litnet_login=settings.litnet_login,
-            litnet_password=settings.litnet_password,
-            ranobelib_login=settings.ranobelib_login,
-            ranobelib_password=settings.ranobelib_password,
-        ),
+        client,
         settings.admin_chat_id,
         alert_bot,
         UserStore(settings.data_dir / "users.json"),
@@ -2279,7 +2423,6 @@ async def run_bot(settings: Settings) -> None:
         run_metrics_server(analytics_store, settings.metrics_host, settings.metrics_port)
     )
     retention_task = asyncio.create_task(run_history_retention(analytics_store))
-    sessions_task = asyncio.create_task(_expire_sessions())
 
     async def redownload(message: Message, request: AlertRetry, delivery: Redelivery) -> bool | None:
         return await _process_download(
@@ -2293,6 +2436,7 @@ async def run_bot(settings: Settings) -> None:
     saved = DownloadJobs(settings.data_dir / 'download-queue.sqlite3', bot.id,
                          limits.max_queue_jobs, limits.max_collection_batches)
     queues.saved_jobs = saved
+    sessions_task = asyncio.create_task(_expire_sessions(saved))
     redelivery = AlertRedelivery(bot, settings.admin_chat_id, analytics_store.alert_retries, redownload, saved_jobs=saved)
     dispatcher['alert_redelivery'] = redelivery
     restore_tasks: dict[int, asyncio.Task] = {}
@@ -2303,10 +2447,15 @@ async def run_bot(settings: Settings) -> None:
             if entry.id not in saved.entries:
                 return
             payload = entry.payload
+            if follow := payload.get('follow'):
+                user_id = payload['message']['from_user']['id']
+                subscription = saved.library.follow(follow['id'], user_id)
+                if subscription is None or subscription['paused'] or not await has_subscription(analytics_store, user_id):
+                    saved.finish(entry)
+                    return
             url, formats = payload['url'], tuple(payload['formats'])
             opening_page = payload.get('opening_page', 'default')
             message = Message.model_validate(payload['message']).as_(bot)
-            client = dispatcher['ficbook_client']
             if alert := payload.get('alert'):
                 source = alert_bot or bot
                 admin_message = Message.model_validate(alert['message']).as_(source)
@@ -2353,12 +2502,39 @@ async def run_bot(settings: Settings) -> None:
 
     dispatcher['restore_downloads'] = restore_downloads
     redelivery.schedule = restore_downloads
+
+    def enqueue_follow(row, indexes, identities, completed):
+        user_id, url, options = row['user_id'], row['url'], row['options']
+        formats = tuple(options['formats'])
+        cover, opening_page = options['cover_enabled'], options['opening_page']
+        key = json.dumps(download_key(user_id, user_id, url, formats, cover, indexes, opening_page))
+        if any(entry.payload.get('key') == key for entry in saved.entries.values()):
+            return False
+        try:
+            saved.add(dict(token=token_urlsafe(9), key=key, kind='work', url=url, formats=formats,
+                           cover_enabled=cover, opening_page=opening_page,
+                           chapters=sorted(indexes) if indexes is not None else None,
+                           follow=dict(id=row['id'], chapters=identities, completed=completed,
+                                       initial=bool(options.get('initial_pending'))),
+                           message=dict(message_id=0, date=int(time()), chat=dict(id=user_id, type='private'),
+                                        from_user=dict(id=user_id, is_bot=False, first_name=''))))
+        except (OverflowError, sqlite3.Error):
+            return False
+        restore_downloads()
+        return True
+
+    dispatcher['enqueue_follow'] = enqueue_follow
+    following_task = asyncio.create_task(
+        follow_loop(saved, queues, client, analytics_store, enqueue_follow, restore_downloads))
     try:
         await _set_bot_commands(bot, settings.admin_chat_id)
         restore_downloads()
         await poll_bots(dispatcher, bot, redelivery, alert_bot,
                         tasks_concurrency_limit=limits.max_queue_jobs + 64)
     finally:
+        following_task.cancel()
+        sessions_task.cancel()
+        await asyncio.gather(following_task, sessions_task, return_exceptions=True)
         tasks = tuple(restore_tasks.values())
         for task in tasks:
             task.cancel()
@@ -2367,8 +2543,7 @@ async def run_bot(settings: Settings) -> None:
         saved.db.close()
         metrics_task.cancel()
         retention_task.cancel()
-        sessions_task.cancel()
-        await asyncio.gather(metrics_task, retention_task, sessions_task, return_exceptions=True)
+        await asyncio.gather(metrics_task, retention_task, return_exceptions=True)
         await asyncio.to_thread(close_download_workers)
         await asyncio.to_thread(analytics_store.close)
         await bot.session.close()
@@ -2385,6 +2560,10 @@ async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
         BotCommand(command="start", description="Начать работу"),
         BotCommand(command="settings", description="Настройки скачивания"),
         BotCommand(command="help", description="Написать в поддержку"),
+        BotCommand(command="subscribe", description="Подписка"),
+        BotCommand(command="donate", description="Поддержать автора"),
+        BotCommand(command="paysupport", description="Помощь с оплатой"),
+        BotCommand(command="following", description="Отслеживаемые работы"),
         BotCommand(command="cancel", description="Отменить текущее действие"),
     ]
     await bot.set_my_commands(commands)

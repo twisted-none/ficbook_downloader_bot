@@ -207,11 +207,16 @@ class RanobelibClient:
         slug = self._slug(url)
         info = self._info(slug)
         chapters = self._chapters(slug)
+        status = self._status(info.get('status'))
+        if not status and type(status_id := info.get('status_id')) is int:
+            status = {1: 'в процессе', 2: 'завершён'}.get(status_id, '')
         return StoryPreview(
             title=self._title(info),
             author=self._authors(info),
             source_url=url,
-            chapters=[ChapterPreview(chapter.index, chapter.title) for chapter in chapters],
+            chapters=[ChapterPreview(chapter.index, chapter.title, f'{chapter.volume}/{chapter.number}')
+                      for chapter in chapters],
+            status=status,
         )
 
     def _info(self, slug: str) -> dict[str, Any]:

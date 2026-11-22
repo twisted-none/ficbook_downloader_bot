@@ -4,11 +4,15 @@ from email.utils import format_datetime
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.error import HTTPError
 
 from src.bot import app
-from src.core.download_queue import DownloadQueuePool
+from src.bot.ficbook_search import _run_catalog_preview
+from src.core.download_queue import AO3ReadPausedError, DownloadQueuePool
 from src.core.models import Story
-from src.sources.ao3_status import AO3RateLimitError
+from src.sources.ao3_status import AO3RateLimitError, probe_status
+from src.sources.catalog_filters import _public_response
+from src.sources.discovery import _read
 from src.sources.ficbook import FicbookClient, FicbookRateLimitError
 
 
@@ -45,6 +49,65 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
         later = format_datetime(datetime.now(timezone.utc) + timedelta(minutes=10))
         self.assertGreater(AO3RateLimitError({'Retry-After': later}).retry_after, 590)
         self.assertIsNone(AO3RateLimitError({'Retry-After': 'invalid'}).retry_after)
+
+    def test_missing_retry_after_backs_off_and_success_resets_the_delay(self):
+        queues = DownloadQueuePool()
+        now = 100.0
+        for delay in (300, 600, 1200, 2400, 3600, 3600):
+            self.assertEqual(queues.record_ao3_rate_limit(None, now=now), delay)
+            now += delay
+        self.assertEqual(queues.record_ao3_rate_limit(7200, now=now), 7200)
+        queues.clear_ao3_rate_limit()
+        self.assertEqual(queues.record_ao3_rate_limit(None, now=now), 300)
+
+    def test_search_and_suggestions_preserve_retry_after(self):
+        def limited():
+            return HTTPError(URL, 429, 'Limited', {'Retry-After': '720'}, None)
+
+        with self.assertRaises(AO3RateLimitError) as caught:
+            _read(Mock(open=Mock(side_effect=limited())), URL, lambda _: True)
+        self.assertEqual(caught.exception.retry_after, 720)
+        with patch('src.sources.catalog_filters.build_safe_opener',
+                   return_value=Mock(open=Mock(side_effect=limited()))), self.assertRaises(AO3RateLimitError) as caught:
+            _public_response('https://archiveofourown.org/autocomplete/fandom', 'archiveofourown.org')
+        self.assertEqual(caught.exception.retry_after, 720)
+
+    def test_status_probe_preserves_retry_after_without_a_second_request(self):
+        with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
+                patch('src.sources.ao3_status._probe_http_status', side_effect=AO3RateLimitError({'Retry-After': '720'})), \
+                patch('src.sources.ao3_browser.probe_browser_status') as browser, \
+                self.assertRaises(AO3RateLimitError) as caught:
+            probe_status(propagate_rate_limit=True)
+        self.assertEqual(caught.exception.retry_after, 720)
+        browser.assert_not_called()
+
+    async def test_search_rate_limit_pauses_suggestions_and_downloads_but_not_other_sites(self):
+        queues = DownloadQueuePool()
+        clock = [100.0]
+        search = AsyncMock(side_effect=AO3RateLimitError({}))
+        suggestions = AsyncMock()
+        unrelated = AsyncMock(return_value='ok')
+        work = AsyncMock(return_value='story')
+        pauses = []
+
+        async def sleep(delay):
+            pauses.append(delay)
+            clock[0] += delay
+        fake_asyncio = SimpleNamespace(sleep=sleep, wait_for=asyncio.wait_for)
+        with (patch('src.core.download_queue.monotonic', side_effect=lambda: clock[0]),
+              patch.object(app, 'monotonic', side_effect=lambda: clock[0]),
+              patch.object(app, 'asyncio', fake_asyncio)):
+            with self.assertRaises(AO3ReadPausedError):
+                await _run_catalog_preview(queues, 'ao3', search, 1)
+            with self.assertRaises(AO3ReadPausedError):
+                await _run_catalog_preview(queues, 'ao3_tags', suggestions, 1)
+            self.assertEqual(await _run_catalog_preview(queues, 'wattpad', unrelated, 1), 'ok')
+            self.assertEqual(await app._run_ao3_request(
+                queues, work, SimpleNamespace(start_phase=AsyncMock()), ('epub',)), 'story')
+        suggestions.assert_not_awaited()
+        work.assert_awaited_once()
+        self.assertEqual(pauses, [300])
+        self.assertEqual(queues.ao3_retry_at, 0)
 
     def test_download_and_preview_preserve_rate_limit(self):
         for method, internal in (('download', '_download_once'), ('preview', '_preview_once')):

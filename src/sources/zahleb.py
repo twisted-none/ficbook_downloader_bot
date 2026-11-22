@@ -146,9 +146,16 @@ class ZahlebClient:
         root = normalize_zahleb_url(url)
         book, chapters = self._book(self._page(root), root)
         preview = StoryPreview(book['title'], book['shortAuthor'], root,
-                               [ChapterPreview(i, item['title']) for i, item in enumerate(chapters, 1)])
+                               [ChapterPreview(i, item['title'], item['objectId'])
+                                for i, item in enumerate(chapters, 1)],
+                               status=self._status(book))
         validate_preview(preview)
         return preview
+
+    @staticmethod
+    def _status(book):
+        continued = book.get('continued')
+        return {True: 'В процессе', False: 'Завершён'}.get(continued, '') if isinstance(continued, bool) else ''
 
     @bounded_operation
     def download(self, url: str, progress: Callable[[str], None] | None = None,
@@ -214,7 +221,7 @@ class ZahlebClient:
             description=_string(book.get('subtitle')), chapters=bodies,
             fandoms=_labels(book.get('fanbase')), genres=genres,
             pairings=_labels(book.get('pairs')), rating=rating,
-            status='В процессе' if book.get('continued') is True else 'Завершён' if book.get('continued') is False else '',
+            status=self._status(book),
             cover=self._cover(book.get('coverImage')))
         validate_story(story)
         return story

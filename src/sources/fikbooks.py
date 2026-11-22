@@ -50,8 +50,14 @@ class FikbooksClient:
         soup = self._soup(root)
         title, author, _ = self._credits(soup)
         chapters = self._chapters(soup, root)
-        return StoryPreview(title, author, root, [ChapterPreview(i, title)
-                                                 for i, (title, _) in enumerate(chapters, 1)])
+        return StoryPreview(title, author, root, [ChapterPreview(i, label, link)
+                                                 for i, (label, link) in enumerate(chapters, 1)],
+                            status=self._status(soup))
+
+    @staticmethod
+    def _status(soup):
+        return next((label for node in soup.select('.article-header .card-item__badge')
+                     if (label := _text(node)) in {'Завершён', 'Завершен', 'В процессе', 'Заморожен'}), '')
 
     @bounded_operation
     def download(self, url: str, progress: Callable[[str], None] | None = None,
@@ -90,7 +96,7 @@ class FikbooksClient:
                       fandoms=[_text(node) for node in soup.select('.article-categories a')],
                       genres=[_text(node) for node in soup.select('.article-top .tag-field__item')],
                       pairings=[_text(node) for node in soup.select('.article-top .pairaing-field__item')],
-                      status=next((b for b in badges if b in {'Завершён', 'Завершен', 'В процессе', 'Заморожен'}), ''),
+                      status=self._status(soup),
                       rating=next((b for b in badges if re.fullmatch(r'(?:G|PG-13|R|NC-17|NC-21)', b)), ''),
                       cover=self._cover(soup, root))
         validate_story(story)

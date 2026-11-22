@@ -1,0 +1,71 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from aiogram import Router
+
+from src.bot.subscriptions import register_subscription_handlers
+
+
+class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        router = Router()
+        register_subscription_handlers(router)
+        self.checkout = router.pre_checkout_query.handlers[0].callback
+        self.paid = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'paid')
+        self.manage = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'manage')
+        self.subscribe = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'subscribe')
+        self.donate = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'donate')
+        self.store = SimpleNamespace(subscriptions=Mock())
+
+    async def test_subscribe_lists_each_search_platform(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=123), answer=AsyncMock())
+        self.store.subscriptions.paid_period.return_value = None
+        self.store.subscriptions.active.return_value = False
+        await self.subscribe(message, self.store)
+        self.assertIn('Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб и Litnet',
+                      message.answer.await_args.args[0])
+
+    async def test_donate_links_to_the_author_and_explains_both_proofs(self):
+        message = SimpleNamespace(answer=AsyncMock())
+        env = {'BOOSTY_URL': 'https://boosty.to/example', 'DONATION_CARD_NUMBER': '0000'}
+        with patch.dict('os.environ', env, clear=True):
+            await self.donate(message)
+        text = message.answer.await_args.args[0]
+        self.assertIn('https://t.me/twistednone', text)
+        self.assertIn('скриншот чека', text)
+        self.assertIn('где видна подписка', text)
+        self.assertEqual(message.answer.await_args.kwargs['reply_markup'].inline_keyboard[0][0].url,
+                         'https://boosty.to/example')
+
+    async def test_checkout_checks_payer_currency_and_price(self):
+        query = SimpleNamespace(from_user=SimpleNamespace(id=123), invoice_payload='subscription:v1:456',
+                                currency='XTR', total_amount=50, answer=AsyncMock())
+        await self.checkout(query, self.store)
+        self.assertFalse(query.answer.await_args.kwargs['ok'])
+        self.store.subscriptions.reserve_checkout.assert_not_called()
+        query.invoice_payload = 'subscription:v1:123'
+        self.store.subscriptions.reserve_checkout.return_value = True
+        await self.checkout(query, self.store)
+        self.assertTrue(query.answer.await_args.kwargs['ok'])
+
+    async def test_confirmed_payment_uses_telegram_expiration_and_ignores_duplicate_notification(self):
+        payment = SimpleNamespace(invoice_payload='subscription:v1:123', currency='XTR', total_amount=50,
+                                  subscription_expiration_date=1800000000, telegram_payment_charge_id='charge',
+                                  is_first_recurring=True)
+        message = SimpleNamespace(from_user=SimpleNamespace(id=123), successful_payment=payment, answer=AsyncMock())
+        self.store.subscriptions.payment.side_effect = [True, False]
+        await self.paid(message, self.store)
+        await self.paid(message, self.store)
+        self.store.subscriptions.payment.assert_called_with(
+            'charge', 123, datetime.fromtimestamp(1800000000, timezone.utc), True)
+        message.answer.assert_awaited_once()
+
+    async def test_only_admin_can_grant_permanent_access(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
+        command = SimpleNamespace(command='grant', args='123 forever')
+        await self.manage(message, command, self.store, 2)
+        self.store.subscriptions.grant.assert_not_called()
+        await self.manage(message, command, self.store, 1)
+        self.store.subscriptions.grant.assert_called_once_with(123, None)

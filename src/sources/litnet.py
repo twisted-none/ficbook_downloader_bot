@@ -129,7 +129,8 @@ class LitnetClient:
                 title=title,
                 author=author,
                 source_url=url,
-                chapters=[ChapterPreview(chapter.index, chapter.title) for chapter in chapters],
+                chapters=[ChapterPreview(chapter.index, chapter.title, chapter.chapter_id) for chapter in chapters],
+                status=self._book_status(book),
             )
 
     def _login_if_configured(self) -> None:
@@ -198,11 +199,9 @@ class LitnetClient:
         description = self._metadata(reader, "og:description")
         author = self._text(reader.select_one("a.sa-name")) or "unknown"
         page_text = book.get_text(" ", strip=True)
-        status = (
-            "завершён"
-            if re.search(r"\b(?:Закончена|Завершена|Полный текст)\b", page_text, re.I)
-            else ""
-        )
+        status = self._book_status(book)
+        if not status and re.search(r"\b(?:Закончена|Завершена|Полный текст)\b", page_text, re.I):
+            status = "завершён"
         if not status and re.search(r"\b(?:В процессе|Пишется)\b", page_text, re.I):
             status = "в процессе"
         page_count_match = re.search(r"(\d+)\s*стр\.?", page_text, re.I)
@@ -357,6 +356,18 @@ class LitnetClient:
             if text and text != "Литнет" and text not in values:
                 values.append(text)
         return values
+
+    @staticmethod
+    def _book_status(book):
+        if book.select_one('.book-status-full'):
+            return 'завершён'
+        for node in book.select('[class*="book-status"], [itemprop="bookStatus"]'):
+            text = node.get_text(' ', strip=True).casefold()
+            if text in {'закончена', 'завершена', 'полный текст'}:
+                return 'завершён'
+            if text in {'в процессе', 'пишется'}:
+                return 'в процессе'
+        return ''
 
     def _annotation(self, description: str, status: str, updated: str) -> str:
         parts = [f"<p>{escape(description)}</p>" if description else ""]
