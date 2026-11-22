@@ -67,11 +67,13 @@ def register_subscription_handlers(router):
     async def donate(message):
         url = os.getenv('BOOSTY_URL', '').strip()
         card = os.getenv('DONATION_CARD_NUMBER', '').strip()
+        text = '🪙 <b>Поддержать автора</b>\n\nСпасибо, что помогаешь оплачивать сервер и развивать бота!'
         rows = []
         parts = urlsplit(url)
         if parts.scheme == 'https' and parts.netloc.lower() in {'boosty.to', 'www.boosty.to'} and parts.path.strip('/'):
             rows.append([InlineKeyboardButton(text='Boosty · 100 ₽ в месяц', url=url)])
-        text = '🪙 <b>Поддержать автора</b>\n\nСпасибо, что помогаешь оплачивать сервер и развивать бота!'
+            text += ('\n\nПоддержать бота можно на Boosty за 100 ₽ в месяц. '
+                     'Чтобы оформить подписку, нажми кнопку ниже.')
         if card:
             text += f'\n\nНомер карты для перевода\n<code>{escape(card)}</code>'
         if rows or card:
