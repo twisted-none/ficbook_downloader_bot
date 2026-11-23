@@ -54,7 +54,7 @@ def main_keyboard(*, is_admin: bool = False, has_search: bool = False) -> ReplyK
     if is_admin:
         keyboard.append([KeyboardButton(text="/broadcast"), KeyboardButton(text="/queue")])
         keyboard.append([KeyboardButton(text="/stop"), KeyboardButton(text="/resume")])
-        keyboard.append([KeyboardButton(text=SUBSCRIPTION_ADMIN_BUTTON)])
+        keyboard.append([KeyboardButton(text=SUBSCRIPTION_ADMIN_BUTTON), KeyboardButton(text="/substats")])
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 

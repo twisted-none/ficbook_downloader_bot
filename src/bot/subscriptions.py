@@ -161,10 +161,12 @@ def register_subscription_handlers(router):
         await message.answer(
             '<b>Управление подписками</b>\n\n'
             '<code>/grant 123456789 30</code> — выдать доступ на 30 дней.\n'
+            '<code>/grant @username 30</code> — выдать доступ на 30 дней по Telegram-имени.\n'
             '<code>/grant 123456789 forever</code> — выдать бессрочный доступ.\n'
+            '<code>/grant @username forever</code> — выдать бессрочный доступ по Telegram-имени.\n'
             '<code>/revoke 123456789</code> — отозвать доступ, выданный вручную.\n'
             '/substats — показать число активных подписок.\n\n'
-            'Замени 123456789 на Telegram ID пользователя.'
+            'Подставь Telegram ID или имя пользователя. Для выдачи по имени пользователь должен написать боту.'
         )
 
     @router.message(private, Command('substats'))
@@ -185,15 +187,30 @@ def register_subscription_handlers(router):
             return
         args = (command.args or '').split()
         grant = command.command == 'grant'
-        if (len(args) != (2 if grant else 1) or not re.fullmatch(r'[1-9][0-9]{0,15}', args[0])
+        if (len(args) != (2 if grant else 1)
                 or grant and not (args[1] == 'forever' or re.fullmatch(r'[1-9][0-9]{0,3}', args[1]))):
-            await message.answer('Использование: /grant ID дни, /grant ID forever или /revoke ID.')
+            await subscription_help(message, admin_chat_id)
             return
-        user_id = int(args[0])
+        target = args[0]
+        if re.fullmatch(r'[1-9][0-9]{0,15}', target):
+            user_id = int(target)
+        elif grant and re.fullmatch(r'@[A-Za-z0-9_]{1,32}', target):
+            user_ids = await asyncio.to_thread(analytics_store.find_user_ids_by_username, target[1:])
+            if not user_ids:
+                await message.answer('Не нашёл пользователя с этим именем. Попроси его написать боту или укажи Telegram ID.')
+                return
+            if len(user_ids) > 1:
+                await message.answer('В базе несколько пользователей с этим именем. Укажи числовой Telegram ID.')
+                return
+            user_id = user_ids[0]
+        else:
+            await subscription_help(message, admin_chat_id)
+            return
         if grant:
             await asyncio.to_thread(analytics_store.subscriptions.grant, user_id,
                                     None if args[1] == 'forever' else int(args[1]))
-            await message.answer(f'Доступ выдан пользователю {user_id}.')
+            recipient = f'{target} (ID {user_id})' if target.startswith('@') else str(user_id)
+            await message.answer(f'Доступ выдан пользователю {recipient}.')
         else:
             await asyncio.to_thread(analytics_store.subscriptions.revoke, user_id)
             await message.answer(f'Ручной доступ пользователя {user_id} отозван.')

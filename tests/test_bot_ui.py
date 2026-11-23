@@ -21,9 +21,13 @@ class BotUiTests(unittest.TestCase):
         self.assertIn("/queue", admin_buttons)
         self.assertIn(SUBSCRIPTION_ADMIN_BUTTON, admin_buttons)
         self.assertNotIn(SUBSCRIPTION_ADMIN_BUTTON, user_buttons)
+        self.assertIn('/substats', admin_buttons)
+        self.assertNotIn('/substats', user_buttons)
         group_message = SimpleNamespace(from_user=SimpleNamespace(id=123), chat=SimpleNamespace(id=-42))
         group_keyboard = main_keyboard_for_message(group_message, 123)
-        self.assertNotIn(SUBSCRIPTION_ADMIN_BUTTON, {button.text for row in group_keyboard.keyboard for button in row})
+        group_buttons = {button.text for row in group_keyboard.keyboard for button in row}
+        self.assertNotIn(SUBSCRIPTION_ADMIN_BUTTON, group_buttons)
+        self.assertNotIn('/substats', group_buttons)
 
     def test_welcome_mentions_ao3_and_free_litnet_books(self) -> None:
         self.assertIn("Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet", WELCOME_TEXT)

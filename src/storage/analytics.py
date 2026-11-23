@@ -109,6 +109,16 @@ class AnalyticsStore:
                 (user.id, user.username or "", user.full_name or "", started, self.history_retention_days, started),
             )
 
+    def find_user_ids_by_username(self, username: str) -> tuple[int, ...]:
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT user_id FROM bot_users
+                   WHERE lower(username) = %s AND profile_expires_at > now()
+                   LIMIT 2""",
+                (username.lower(),),
+            ).fetchall()
+        return tuple(row['user_id'] for row in rows)
+
     def start_download(self, user_id: int, url: str) -> int:
         with self._connect() as db:
             row = db.execute(

@@ -72,6 +72,28 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         await self.manage(message, command, self.store, 1)
         self.store.subscriptions.grant.assert_called_once_with(123, None)
 
+    async def test_grant_accepts_username_for_timed_and_permanent_access(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
+        self.store.find_user_ids_by_username = Mock(return_value=(123,))
+        for duration, days in [('30', 30), ('forever', None)]:
+            with self.subTest(duration=duration):
+                command = SimpleNamespace(command='grant', args=f'@TwistedNone {duration}')
+                await self.manage(message, command, self.store, 1)
+                self.store.find_user_ids_by_username.assert_called_with('TwistedNone')
+                self.store.subscriptions.grant.assert_called_with(123, days)
+                self.assertIn('@TwistedNone (ID 123)', message.answer.await_args.args[0])
+
+    async def test_grant_with_username_requires_admin_and_unique_match(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
+        command = SimpleNamespace(command='grant', args='@reader 30')
+        self.store.find_user_ids_by_username = Mock(side_effect=[(), (123, 456)])
+        await self.manage(message, command, self.store, 2)
+        self.store.find_user_ids_by_username.assert_not_called()
+        for expected in ['Не нашёл', 'несколько пользователей']:
+            await self.manage(message, command, self.store, 1)
+            self.assertIn(expected, message.answer.await_args.args[0])
+        self.store.subscriptions.grant.assert_not_called()
+
     async def test_subscription_help_and_stats_require_admin_private_chat(self):
         for sender_id, chat_id in [(2, 2), (1, -42), (2, 1)]:
             message = SimpleNamespace(from_user=SimpleNamespace(id=sender_id),
@@ -86,6 +108,7 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         help_text = message.answer.await_args.args[0]
         self.assertIn('/grant 123456789 30', help_text)
         self.assertIn('/grant 123456789 forever', help_text)
+        self.assertIn('/grant @username 30', help_text)
         self.assertIn('/revoke 123456789', help_text)
         self.assertIn('/substats', help_text)
 
