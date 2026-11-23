@@ -1,11 +1,14 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiogram import Router
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
 
-from src.bot.subscriptions import register_subscription_handlers
+from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
+from src.bot.subscriptions import SEARCH_BUTTON, SUBSCRIPTION_ADMIN_BUTTON, register_subscription_handlers
 
 
 class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
@@ -23,11 +26,29 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_subscribe_lists_each_search_platform(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=123), answer=AsyncMock())
-        self.store.subscriptions.paid_period.return_value = None
-        self.store.subscriptions.active.return_value = False
+        self.store.subscriptions.access_periods.return_value = dict(paid_until=None, granted_until=None, permanent=False)
         await self.subscribe(message, self.store)
         self.assertIn('Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб и Litnet',
                       message.answer.await_args.args[0])
+        self.assertIn('написать мне об этом (<a href="https://t.me/twistednone">@twistednone</a>)',
+                      message.answer.await_args.args[0])
+
+    async def test_subscribe_shows_effective_access_period_at_the_bottom(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=123), answer=AsyncMock())
+        now = datetime.now(timezone.utc)
+        for paid, granted, permanent, expected in (
+            (now + timedelta(hours=2), None, False, 'Дней до окончания доступа — 1.'),
+            (None, now + timedelta(days=6, hours=1), False, 'Дней до окончания доступа — 7.'),
+            (now + timedelta(days=1), now + timedelta(days=8, hours=1), False, 'Дней до окончания доступа — 9.'),
+            (now + timedelta(days=1), None, True, 'Доступ к подписке бессрочный.'),
+            (None, None, False, 'Сейчас подписка не активна.'),
+        ):
+            with self.subTest(expected=expected):
+                self.store.subscriptions.access_periods.return_value = dict(paid_until=paid,
+                                                                            granted_until=granted,
+                                                                            permanent=permanent)
+                await self.subscribe(message, self.store)
+                self.assertTrue(message.answer.await_args.args[0].endswith(expected))
 
     async def test_donate_links_to_the_author_and_explains_both_proofs(self):
         message = SimpleNamespace(answer=AsyncMock())
@@ -58,22 +79,41 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
                                   is_first_recurring=True)
         message = SimpleNamespace(from_user=SimpleNamespace(id=123), successful_payment=payment, answer=AsyncMock())
         self.store.subscriptions.payment.side_effect = [True, False]
-        await self.paid(message, self.store)
+        await self.paid(message, self.store, 123)
         await self.paid(message, self.store)
         self.store.subscriptions.payment.assert_called_with(
             'charge', 123, datetime.fromtimestamp(1800000000, timezone.utc), True)
         message.answer.assert_awaited_once()
+        markup = message.answer.await_args.kwargs['reply_markup']
+        self.assertTrue({SEARCH_BUTTON, FOLLOW_BUTTON, FOLLOWING_BUTTON, SUBSCRIPTION_ADMIN_BUTTON}
+                        <= {button.text for row in markup.keyboard for button in row})
 
     async def test_only_admin_can_grant_permanent_access(self):
-        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock(),
+                                  bot=SimpleNamespace(send_message=AsyncMock()))
         command = SimpleNamespace(command='grant', args='123 forever')
         await self.manage(message, command, self.store, 2)
         self.store.subscriptions.grant.assert_not_called()
         await self.manage(message, command, self.store, 1)
         self.store.subscriptions.grant.assert_called_once_with(123, None)
+        message.bot.send_message.assert_awaited_once()
+        self.assertEqual(message.bot.send_message.await_args.args[0], 123)
+        markup = message.bot.send_message.await_args.kwargs['reply_markup']
+        labels = {button.text for row in markup.keyboard for button in row}
+        self.assertTrue({SEARCH_BUTTON, FOLLOW_BUTTON, FOLLOWING_BUTTON} <= labels)
+        self.assertNotIn(SUBSCRIPTION_ADMIN_BUTTON, labels)
+
+    async def test_manual_subscription_survives_blocked_notification(self):
+        failure = TelegramForbiddenError(method=SendMessage(chat_id=123, text='test'), message='bot was blocked')
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock(),
+                                  bot=SimpleNamespace(send_message=AsyncMock(side_effect=failure)))
+        await self.manage(message, SimpleNamespace(command='grant', args='123 30'), self.store, 1)
+        self.store.subscriptions.grant.assert_called_once_with(123, 30)
+        self.assertIn('Уведомление доставить не удалось', message.answer.await_args.args[0])
 
     async def test_grant_accepts_username_for_timed_and_permanent_access(self):
-        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock(),
+                                  bot=SimpleNamespace(send_message=AsyncMock()))
         self.store.find_user_ids_by_username = Mock(return_value=(123,))
         for duration, days in [('30', 30), ('forever', None)]:
             with self.subTest(duration=duration):

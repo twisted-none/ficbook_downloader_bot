@@ -46,6 +46,9 @@ class AnalyticsSnapshot:
     success_ratio: float
     users: list[UserStats]
     top_fanfics: list[FanficStats]
+    active_subscribers: int = 0
+    active_star_subscribers: int = 0
+    active_granted_subscribers: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +361,7 @@ class AnalyticsStore:
             )
             attempts = _scalar(db, "SELECT COUNT(*) FROM downloads")
             successes = _scalar(db, "SELECT COUNT(*) FROM downloads WHERE status = 'success'")
+            subscribers = self.subscriptions.read_active_counts(db)
             users = [
                 UserStats(
                     user_id=int(row["user_id"]),
@@ -399,7 +403,10 @@ class AnalyticsStore:
                 )
             ]
         ratio = successes / attempts if attempts else 0.0
-        return AnalyticsSnapshot(started, active, attempts, successes, ratio, users, top)
+        return AnalyticsSnapshot(started, active, attempts, successes, ratio, users, top,
+                                 active_subscribers=subscribers['total'],
+                                 active_star_subscribers=subscribers['paid'],
+                                 active_granted_subscribers=subscribers['granted'])
 
     def _initialize(self) -> None:
         with self.lock, self._connect() as db, db.transaction():
@@ -578,6 +585,15 @@ def render_prometheus(snapshot: AnalyticsSnapshot) -> str:
         "# HELP ficbook_bot_download_success_ratio Successful downloads divided by all attempts.",
         "# TYPE ficbook_bot_download_success_ratio gauge",
         f"ficbook_bot_download_success_ratio {snapshot.success_ratio:.6f}",
+        "# HELP ficbook_bot_active_subscribers Unique users with active subscription access.",
+        "# TYPE ficbook_bot_active_subscribers gauge",
+        f"ficbook_bot_active_subscribers {snapshot.active_subscribers}",
+        "# HELP ficbook_bot_active_star_subscribers Users with an active paid Stars subscription.",
+        "# TYPE ficbook_bot_active_star_subscribers gauge",
+        f"ficbook_bot_active_star_subscribers {snapshot.active_star_subscribers}",
+        "# HELP ficbook_bot_active_granted_subscribers Users with an active manual grant.",
+        "# TYPE ficbook_bot_active_granted_subscribers gauge",
+        f"ficbook_bot_active_granted_subscribers {snapshot.active_granted_subscribers}",
     ]
     lines.extend(
         [

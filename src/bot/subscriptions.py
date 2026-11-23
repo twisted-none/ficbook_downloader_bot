@@ -4,9 +4,11 @@ import os
 import re
 from datetime import datetime, timezone
 from html import escape
+from math import ceil
 from urllib.parse import urlsplit
 
 from aiogram import F
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, or_f
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from src.bot.sessions import ExpiringSet
@@ -20,6 +22,7 @@ search_keyboard_users = ExpiringSet()
 PRICE = 50
 PERIOD = 30 * 24 * 60 * 60
 logger = logging.getLogger(__name__)
+SECONDS_PER_DAY = 24 * 60 * 60
 
 
 def _payload(user_id):
@@ -28,6 +31,13 @@ def _payload(user_id):
 
 def _is_subscription_admin(message, admin_chat_id):
     return bool(admin_chat_id and message.from_user and message.from_user.id == message.chat.id == admin_chat_id)
+
+
+def _activated_keyboard(user_id, admin_chat_id):
+    from src.bot.ui import main_keyboard_for_user
+
+    search_keyboard_users.add(user_id)
+    return main_keyboard_for_user(user_id, admin_chat_id)
 
 
 async def has_subscription(analytics_store, user_id):
@@ -47,7 +57,9 @@ def register_subscription_handlers(router):
     @router.message(private, or_f(Command('subscribe'), F.text == SUBSCRIBE_BUTTON))
     async def subscribe(message, analytics_store):
         user_id = message.from_user.id
-        paid = await asyncio.to_thread(analytics_store.subscriptions.paid_period, user_id)
+        periods = await asyncio.to_thread(analytics_store.subscriptions.access_periods, user_id)
+        paid_until = periods['paid_until']
+        granted_until = periods['granted_until']
         rows = []
         text = ('⭐ <b>Подписка</b>\n\n'
                 '50 ⭐ за 30 дней с автопродлением.\n'
@@ -56,16 +68,26 @@ def register_subscription_handlers(router):
                 '📚 Поиск по работам автора на Ficbook.\n'
                 '💾 Сохранение наборов поисковых фильтров.\n'
                 '🔔 Follow Story — получай новые главы или всю работу после завершения.\n\n'
-                'Если тебе неудобно оплачивать подписку звёздами, загляни в раздел '
+                'Или можешь поддержать меня другими способами и написать мне об этом '
+                '(<a href="https://t.me/twistednone">@twistednone</a>), для этого загляни в раздел '
                 '«🪙 Поддержать автора» или открой /donate.\n'
                 'По вопросам оплаты напиши /paysupport.')
-        if paid:
-            text += f'\n\nОплачено до {paid["expires_at"]:%d.%m.%Y} (UTC).'
+        if paid_until:
+            text += f'\n\nОплачено до {paid_until.astimezone(timezone.utc):%d.%m.%Y} (UTC).'
             rows.append([InlineKeyboardButton(text='Отключить автопродление', callback_data='subscription:cancel')])
         else:
-            if await has_subscription(analytics_store, user_id):
-                text += '\n\nУ тебя уже есть доступ к функциям подписки.'
             rows.append([InlineKeyboardButton(text='Оформить за 50 ⭐', callback_data='subscription:buy')])
+        if periods['permanent']:
+            search_keyboard_users.add(user_id)
+            text += '\n\nДоступ к подписке бессрочный.'
+        elif paid_until or granted_until:
+            search_keyboard_users.add(user_id)
+            expires_at = max(end for end in (paid_until, granted_until) if end is not None)
+            remaining = (expires_at - datetime.now(timezone.utc)).total_seconds()
+            text += f'\n\nДней до окончания доступа — {max(0, ceil(remaining / SECONDS_PER_DAY))}.'
+        else:
+            search_keyboard_users.discard(user_id)
+            text += '\n\nСейчас подписка не активна.'
         await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
     @router.message(private, or_f(Command('donate'), F.text == DONATE_BUTTON))
@@ -121,7 +143,7 @@ def register_subscription_handlers(router):
                            'Не удалось оформить подписку. Проверь статус в /subscribe и попробуй позже.')
 
     @router.message(F.successful_payment.invoice_payload.startswith('subscription:v1:'))
-    async def paid(message, analytics_store):
+    async def paid(message, analytics_store, admin_chat_id=None):
         payment = message.successful_payment
         if (payment.invoice_payload != _payload(message.from_user.id) or payment.currency != 'XTR'
                 or payment.total_amount != PRICE or not payment.subscription_expiration_date):
@@ -131,10 +153,11 @@ def register_subscription_handlers(router):
             datetime.fromtimestamp(payment.subscription_expiration_date, timezone.utc),
             bool(payment.is_first_recurring))
         if created:
-            from src.bot.ui import main_keyboard_for_message
-            search_keyboard_users.add(message.from_user.id)
-            await message.answer('⭐ Оплата подтверждена. Подписка активна.',
-                                 reply_markup=main_keyboard_for_message(message, None))
+            keyboard = _activated_keyboard(message.from_user.id, admin_chat_id)
+            try:
+                await message.answer('⭐ Оплата подтверждена. Подписка активна.', reply_markup=keyboard)
+            except TelegramAPIError as error:
+                logger.warning('Could not send Stars subscription confirmation: %s', type(error).__name__)
 
     @router.message(F.refunded_payment.invoice_payload.startswith('subscription:v1:'))
     async def refund(message, analytics_store):
@@ -210,7 +233,14 @@ def register_subscription_handlers(router):
             await asyncio.to_thread(analytics_store.subscriptions.grant, user_id,
                                     None if args[1] == 'forever' else int(args[1]))
             recipient = f'{target} (ID {user_id})' if target.startswith('@') else str(user_id)
-            await message.answer(f'Доступ выдан пользователю {recipient}.')
+            notice = f'Доступ выдан пользователю {recipient}.'
+            keyboard = _activated_keyboard(user_id, admin_chat_id)
+            try:
+                await message.bot.send_message(user_id, '⭐ Доступ к подписке открыт.', reply_markup=keyboard)
+            except TelegramAPIError as error:
+                logger.warning('Could not send manual subscription confirmation: %s', type(error).__name__)
+                notice += ' Уведомление доставить не удалось.'
+            await message.answer(notice)
         else:
             await asyncio.to_thread(analytics_store.subscriptions.revoke, user_id)
             await message.answer(f'Ручной доступ пользователя {user_id} отозван.')

@@ -20,6 +20,7 @@ def sample_snapshot():
         12, 3, 20, 15, 0.75,
         [UserStats(987654321, "private_username", "Private Name", 7, "https://example.org/private")],
         [FanficStats("https://example.org/book?token=secret", "Private Title", 9)],
+        active_subscribers=5, active_star_subscribers=4, active_granted_subscribers=2,
     )
 
 
@@ -30,6 +31,9 @@ class MetricsPrivacyTests(unittest.IsolatedAsyncioTestCase):
                       "user_downloads_total", "last_download_url", "secret"):
             self.assertNotIn(value, payload)
         self.assertIn("ficbook_bot_successful_downloads_total 15\n", payload)
+        self.assertIn("ficbook_bot_active_subscribers 5\n", payload)
+        self.assertIn("ficbook_bot_active_star_subscribers 4\n", payload)
+        self.assertIn("ficbook_bot_active_granted_subscribers 2\n", payload)
         self.assertIn('ficbook_bot_top_fanfic_downloads{rank="1"} 9\n', payload)
 
     async def test_parallel_scrapes_share_cache_and_health_does_not_wait_for_database(self):
