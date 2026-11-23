@@ -21,13 +21,14 @@ from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.shared import Inches, Pt, RGBColor
 from PIL import Image as PillowImage, ImageOps, UnidentifiedImageError
+from reportlab.lib.colors import grey
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer
+from reportlab.platypus import HRFlowable, Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer
 
 from src.exporters.html_utils import html_to_text, html_to_text_blocks, normalize_inline_text, normalize_text, tag_text
 from src.core.models import CoverImage, Story
@@ -172,8 +173,10 @@ def build_pdf(story: Story) -> bytes:
                 image.drawHeight = image.imageHeight * scale
                 image.hAlign = 'CENTER'
                 flow.append(image)
-            else:
+            elif isinstance(block, str):
                 flow.append(Paragraph(block, styles['Body']))
+            else:
+                flow.append(block)
     def first_page(canvas, doc):
         if not has_cover:
             _draw_pdf_page_number(canvas, doc)
@@ -387,11 +390,11 @@ def _add_pdf_blocks(flow: list[Any], blocks: list[str], styles: dict[str, Paragr
         flow.append(Paragraph(_pdf_escape(block), styles["Body"]))
 
 
-def _pdf_html_blocks(html: str, illustrations: dict[str, CoverImage] | None = None) -> list[str | CoverImage]:
+def _pdf_html_blocks(html: str, illustrations: dict[str, CoverImage] | None = None) -> list[str | CoverImage | HRFlowable]:
     soup = BeautifulSoup(html, 'lxml')
 
-    def blocks(container: Tag) -> list[str | CoverImage]:
-        result: list[str | CoverImage] = []
+    def blocks(container: Tag) -> list[str | CoverImage | HRFlowable]:
+        result: list[str | CoverImage | HRFlowable] = []
         current: list[str] = []
 
         def flush() -> None:
@@ -408,6 +411,10 @@ def _pdf_html_blocks(html: str, illustrations: dict[str, CoverImage] | None = No
                     result.append(image)
                 continue
             if isinstance(node, Tag) and node.name in SKIP_TAGS:
+                continue
+            if isinstance(node, Tag) and node.name == 'hr':
+                flush()
+                result.append(HRFlowable(width='100%', thickness=0.5, color=grey, spaceBefore=4, spaceAfter=8))
                 continue
             if isinstance(node, Tag) and node.name in CONTAINER_TAGS | {'p', 'blockquote', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}:
                 flush()
@@ -586,6 +593,16 @@ def _add_blocks(document: Document, container: Tag, *, quote: bool = False,
             _add_inline_runs(paragraph, child, illustrations=illustrations)
         elif child.name == "br":
             document.add_paragraph()
+        elif child.name == "hr":
+            paragraph = document.add_paragraph()
+            paragraph.paragraph_format.line_spacing = Pt(6)
+            paragraph.paragraph_format.space_after = Pt(8)
+            borders = OxmlElement('w:pBdr')
+            bottom = OxmlElement('w:bottom')
+            bottom.set(qn('w:val'), 'single')
+            bottom.set(qn('w:sz'), '4')
+            borders.append(bottom)
+            paragraph._p.get_or_add_pPr().insert_element_before(borders, 'w:spacing')
         else:
             paragraph = _add_paragraph(document, "", quote=quote)
             fragment = BeautifulSoup(str(child), 'lxml')

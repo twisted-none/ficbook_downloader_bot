@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
-from src.bot.ui import WELCOME_TEXT, active_download_status, duration_text, main_keyboard, queue_status, sending_status
+from src.bot.subscriptions import SUBSCRIPTION_ADMIN_BUTTON
+from src.bot.ui import (
+    WELCOME_TEXT, active_download_status, duration_text, main_keyboard, main_keyboard_for_message,
+    queue_status, sending_status,
+)
 
 
 class BotUiTests(unittest.TestCase):
@@ -14,6 +19,11 @@ class BotUiTests(unittest.TestCase):
         self.assertNotIn("/queue", user_buttons)
         self.assertIn("/broadcast", admin_buttons)
         self.assertIn("/queue", admin_buttons)
+        self.assertIn(SUBSCRIPTION_ADMIN_BUTTON, admin_buttons)
+        self.assertNotIn(SUBSCRIPTION_ADMIN_BUTTON, user_buttons)
+        group_message = SimpleNamespace(from_user=SimpleNamespace(id=123), chat=SimpleNamespace(id=-42))
+        group_keyboard = main_keyboard_for_message(group_message, 123)
+        self.assertNotIn(SUBSCRIPTION_ADMIN_BUTTON, {button.text for row in group_keyboard.keyboard for button in row})
 
     def test_welcome_mentions_ao3_and_free_litnet_books(self) -> None:
         self.assertIn("Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet", WELCOME_TEXT)

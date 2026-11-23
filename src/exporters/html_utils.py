@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 
 DEFAULT_BLOCK_TAGS = {"article", "blockquote", "div", "li", "ol", "p", "section", "ul"}
 DEFAULT_SKIP_TAGS = {"audio", "iframe", "img", "script", "style", "video"}
+TEXT_SEPARATOR = '* * *'
 
 
 def html_to_text(html: str) -> str:
@@ -41,6 +42,10 @@ def text_blocks_from_container(
             continue
         if child.name == "br":
             _flush_text(blocks, text_nodes)
+            continue
+        if child.name == "hr":
+            _flush_text(blocks, text_nodes)
+            blocks.append(TEXT_SEPARATOR)
             continue
         if child.name in block_tags:
             _flush_text(blocks, text_nodes)

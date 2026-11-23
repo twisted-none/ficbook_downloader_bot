@@ -17,6 +17,8 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.manage = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'manage')
         self.subscribe = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'subscribe')
         self.donate = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'donate')
+        self.help = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'subscription_help')
+        self.stats = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'subscription_stats')
         self.store = SimpleNamespace(subscriptions=Mock())
 
     async def test_subscribe_lists_each_search_platform(self):
@@ -69,3 +71,28 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.store.subscriptions.grant.assert_not_called()
         await self.manage(message, command, self.store, 1)
         self.store.subscriptions.grant.assert_called_once_with(123, None)
+
+    async def test_subscription_help_and_stats_require_admin_private_chat(self):
+        for sender_id, chat_id in [(2, 2), (1, -42), (2, 1)]:
+            message = SimpleNamespace(from_user=SimpleNamespace(id=sender_id),
+                                      chat=SimpleNamespace(id=chat_id), answer=AsyncMock())
+            await self.help(message, 1)
+            await self.stats(message, self.store, 1)
+            message.answer.assert_not_awaited()
+        self.store.subscriptions.active_counts.assert_not_called()
+
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
+        await self.help(message, 1)
+        help_text = message.answer.await_args.args[0]
+        self.assertIn('/grant 123456789 30', help_text)
+        self.assertIn('/grant 123456789 forever', help_text)
+        self.assertIn('/revoke 123456789', help_text)
+        self.assertIn('/substats', help_text)
+
+        self.store.subscriptions.active_counts.return_value = {'paid': 4, 'granted': 2, 'total': 5}
+        await self.stats(message, self.store, 1)
+        self.store.subscriptions.active_counts.assert_called_once_with()
+        stats_text = message.answer.await_args.args[0]
+        self.assertIn('Stars — 4', stats_text)
+        self.assertIn('вручную — 2', stats_text)
+        self.assertIn('активным доступом — 5', stats_text)

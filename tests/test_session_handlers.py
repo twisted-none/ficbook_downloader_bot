@@ -8,7 +8,7 @@ from aiogram.types import Update
 
 from src.bot import app
 from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
-from src.bot.subscriptions import DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON
+from src.bot.subscriptions import DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, SUBSCRIPTION_ADMIN_BUTTON
 from src.bot.types import SettingsDraft, SettingsSession
 from src.core.models import ChapterPreview, StoryPreview
 
@@ -30,6 +30,8 @@ class SessionHandlerTests(unittest.IsolatedAsyncioTestCase):
             ('/search', SEARCH_BUTTON): 'start_search',
             ('/follow', FOLLOW_BUTTON): 'start',
             ('/following', FOLLOWING_BUTTON): 'following',
+            ('/subhelp', SUBSCRIPTION_ADMIN_BUTTON): 'subscription_help',
+            ('/substats',): 'subscription_stats',
             ('https://ficbook.net/readfic/123',): 'on_link',
         }
         async with Bot('111111:fake_test_token').context() as bot:

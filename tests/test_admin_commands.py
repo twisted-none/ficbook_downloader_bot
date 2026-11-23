@@ -25,6 +25,9 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("queue", public)
         self.assertIn("broadcast", admin)
         self.assertIn("queue", admin)
+        subscription_commands = {'subhelp', 'substats', 'grant', 'revoke'}
+        self.assertTrue(subscription_commands <= admin)
+        self.assertFalse(subscription_commands & public)
         self.assertEqual(bot.calls[1][1].chat_id, 123)
 
 

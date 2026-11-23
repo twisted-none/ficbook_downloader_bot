@@ -13,7 +13,9 @@ from aiogram.types import (
 )
 
 from src.bot.types import SettingsDraft, SettingsSession
-from src.bot.subscriptions import DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, search_keyboard_users
+from src.bot.subscriptions import (
+    DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, SUBSCRIPTION_ADMIN_BUTTON, search_keyboard_users,
+)
 from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
 from src.exporters.formats import ALLOWED_FORMATS
 
@@ -52,11 +54,14 @@ def main_keyboard(*, is_admin: bool = False, has_search: bool = False) -> ReplyK
     if is_admin:
         keyboard.append([KeyboardButton(text="/broadcast"), KeyboardButton(text="/queue")])
         keyboard.append([KeyboardButton(text="/stop"), KeyboardButton(text="/resume")])
+        keyboard.append([KeyboardButton(text=SUBSCRIPTION_ADMIN_BUTTON)])
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 
 def main_keyboard_for_message(message: Message, admin_chat_id: int | None) -> ReplyKeyboardMarkup:
-    return main_keyboard_for_user(message.from_user.id if message.from_user else None, admin_chat_id)
+    user_id = message.from_user.id if message.from_user else None
+    is_admin_chat = _is_admin_user(user_id, admin_chat_id) and message.chat.id == admin_chat_id
+    return main_keyboard_for_user(user_id, admin_chat_id if is_admin_chat else None)
 
 
 def main_keyboard_for_user(user_id: int | None, admin_chat_id: int | None) -> ReplyKeyboardMarkup:

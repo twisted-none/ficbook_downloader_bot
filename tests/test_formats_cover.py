@@ -4,6 +4,9 @@ from base64 import b64decode
 from zipfile import ZipFile
 from io import BytesIO
 import unittest
+from unittest.mock import patch
+
+from reportlab.platypus import HRFlowable
 
 from src.core.models import Chapter, CoverImage, Story
 from src.exporters.epub import build_epub
@@ -31,25 +34,32 @@ def _story(cover: bool = True) -> Story:
 
 
 class FormatCoverTests(unittest.TestCase):
-    def test_chapter_notes_keep_order_in_text_and_xml_formats(self) -> None:
+    def test_chapter_notes_are_separated_in_all_formats(self) -> None:
         story = _story(cover=False)
         story.chapters = [
             Chapter(
                 "Chapter 1",
-                "<p><b>Примечания:</b></p><p>Перед главой</p>"
-                "<p>Текст главы</p><p><b>Примечания:</b></p><p>После главы</p>",
+                '<p><b>Примечания:</b></p><p>Перед главой</p><hr />'
+                '<p>Текст главы</p><hr /><p><b>Примечания:</b></p><p>После главы</p>',
             )
         ]
-        payloads = [build_txt(story).decode("utf-8"), build_fb2(story).decode("utf-8")]
+        payloads = [(build_txt(story).decode('utf-8'), '\n* * *\n'),
+                    (build_fb2(story).decode('utf-8'), '<p>* * *</p>')]
         with ZipFile(BytesIO(build_epub(story))) as archive:
-            payloads.append(archive.read("OEBPS/chapter-0001.xhtml").decode("utf-8"))
+            payloads.append((archive.read('OEBPS/chapter-0001.xhtml').decode('utf-8'), '<hr />'))
         with ZipFile(BytesIO(build_docx(story))) as archive:
-            payloads.append(archive.read("word/document.xml").decode("utf-8"))
+            payloads.append((archive.read('word/document.xml').decode('utf-8'), '<w:pBdr>'))
 
-        for payload in payloads:
-            with self.subTest(format=payload[:5]):
-                self.assertLess(payload.index("Перед главой"), payload.index("Текст главы"))
-                self.assertLess(payload.index("Текст главы"), payload.index("После главы"))
+        for payload, separator in payloads:
+            with self.subTest(separator=separator):
+                before, chapter, after = payload.split(separator)
+                self.assertIn('Перед главой', before)
+                self.assertIn('Текст главы', chapter)
+                self.assertIn('После главы', after)
+
+        with patch.object(HRFlowable, 'draw', autospec=True, side_effect=HRFlowable.draw) as draw:
+            self.assertTrue(build_pdf(story).startswith(b'%PDF'))
+        self.assertEqual(draw.call_count, 2)
 
     def test_txt_contains_ficbook_pages(self) -> None:
         text = build_txt(_story()).decode("utf-8")

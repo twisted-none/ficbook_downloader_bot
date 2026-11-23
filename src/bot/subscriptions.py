@@ -15,6 +15,7 @@ from src.bot.sessions import ExpiringSet
 SUBSCRIBE_BUTTON = '⭐ Подписка'
 DONATE_BUTTON = '🪙 Поддержать автора монетой'
 SEARCH_BUTTON = '🔎 Поиск'
+SUBSCRIPTION_ADMIN_BUTTON = '⭐ Управление подписками'
 search_keyboard_users = ExpiringSet()
 PRICE = 50
 PERIOD = 30 * 24 * 60 * 60
@@ -23,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 def _payload(user_id):
     return f'subscription:v1:{user_id}'
+
+
+def _is_subscription_admin(message, admin_chat_id):
+    return bool(admin_chat_id and message.from_user and message.from_user.id == message.chat.id == admin_chat_id)
 
 
 async def has_subscription(analytics_store, user_id):
@@ -149,9 +154,34 @@ def register_subscription_handlers(router):
             user_id=user_id, telegram_payment_charge_id=charge['charge_id'], is_canceled=True)
         await callback.answer('Автопродление отключено. Доступ действует до конца оплаченного периода.', show_alert=True)
 
+    @router.message(private, or_f(Command('subhelp'), F.text == SUBSCRIPTION_ADMIN_BUTTON))
+    async def subscription_help(message, admin_chat_id):
+        if not _is_subscription_admin(message, admin_chat_id):
+            return
+        await message.answer(
+            '<b>Управление подписками</b>\n\n'
+            '<code>/grant 123456789 30</code> — выдать доступ на 30 дней.\n'
+            '<code>/grant 123456789 forever</code> — выдать бессрочный доступ.\n'
+            '<code>/revoke 123456789</code> — отозвать доступ, выданный вручную.\n'
+            '/substats — показать число активных подписок.\n\n'
+            'Замени 123456789 на Telegram ID пользователя.'
+        )
+
+    @router.message(private, Command('substats'))
+    async def subscription_stats(message, analytics_store, admin_chat_id):
+        if not _is_subscription_admin(message, admin_chat_id):
+            return
+        counts = await asyncio.to_thread(analytics_store.subscriptions.active_counts)
+        await message.answer(
+            '<b>Активные подписки</b>\n\n'
+            f'Подписки за Stars — {counts["paid"]}\n'
+            f'Доступ выдан вручную — {counts["granted"]}\n'
+            f'Всего пользователей с активным доступом — {counts["total"]}'
+        )
+
     @router.message(private, Command('grant', 'revoke'))
     async def manage(message, command, analytics_store, admin_chat_id):
-        if not admin_chat_id or message.from_user.id != admin_chat_id or message.chat.id != admin_chat_id:
+        if not _is_subscription_admin(message, admin_chat_id):
             return
         args = (command.args or '').split()
         grant = command.command == 'grant'

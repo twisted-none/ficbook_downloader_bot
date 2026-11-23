@@ -1345,18 +1345,18 @@ class FicbookClient:
         note_before = soup.select_one("div.part-comment-top div.text-preline")
         note_after = soup.select_one("div.part-comment-bottom div.text-preline")
         parts: list[str] = []
-        if note_before:
-            parts.append(self._chapter_note_html(note_before))
+        if note_before and (before := self._chapter_note_html(note_before)):
+            parts.extend((before, '<hr />'))
         parts.append(self._chapter_content_html(soup, chapter))
-        if note_after:
-            parts.append(self._chapter_note_html(note_after))
+        if note_after and (after := self._chapter_note_html(note_after)):
+            parts.extend(('<hr />', after))
         return "".join(parts)
 
     def _chapter_note_html(self, note: Tag) -> str:
-        return (
-            "<p><b>Примечания:</b></p>"
-            f"{self._render_preline_container(note)}"
-        )
+        if not note.get_text(strip=True):
+            return ''
+        content = self._render_preline_container(note)
+        return f'<p><b>Примечания:</b></p>{content}'
 
     def _build_annotation_html(self, story: Any, page_soup: BeautifulSoup, source_url: str) -> str:
         parts: list[str] = []

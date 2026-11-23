@@ -473,8 +473,18 @@ class FicbookMetadataTests(unittest.TestCase):
 
         html = self.client._load_chapter_html(adapter, "https://ficbook.net/readfic/1/1")
 
-        self.assertLess(html.index("Перед главой"), html.index("Текст главы"))
-        self.assertLess(html.index("Текст главы"), html.index("После главы"))
+        before, chapter, after = html.split('<hr />')
+        self.assertIn('Перед главой', before)
+        self.assertIn('Текст главы', chapter)
+        self.assertIn('После главы', after)
+
+        adapter.get_request.return_value = (
+            '<div class="part-comment-top"><div class="text-preline">&nbsp;<br /></div></div>'
+            '<div id="content"><p>Глава без примечаний</p></div>'
+        )
+        html = self.client._load_chapter_html(adapter, 'https://ficbook.net/readfic/1/2')
+        self.assertNotIn('<hr', html)
+        self.assertNotIn('Примечания:', html)
 
     def test_supported_site_urls_are_extracted(self) -> None:
         urls = [

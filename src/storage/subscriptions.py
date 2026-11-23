@@ -39,6 +39,21 @@ class Subscriptions:
                 WHERE user_id = %s AND NOT refunded AND expires_at > now()
                 ORDER BY expires_at DESC LIMIT 1""", (user_id,)).fetchone()
 
+    def active_counts(self):
+        with self.connect() as db:
+            return db.execute("""WITH paid AS (
+                SELECT DISTINCT user_id FROM bot_subscription_payments
+                WHERE NOT refunded AND expires_at > now()
+            ), granted AS (
+                SELECT user_id FROM bot_subscription_grants
+                WHERE expires_at IS NULL OR expires_at > now()
+            )
+            SELECT (SELECT count(*) FROM paid) AS paid,
+                   (SELECT count(*) FROM granted) AS granted,
+                   (SELECT count(*) FROM (
+                       SELECT user_id FROM paid UNION SELECT user_id FROM granted
+                   ) AS active_users) AS total""").fetchone()
+
     def first_charge(self, user_id):
         with self.connect() as db:
             return db.execute("""SELECT charge_id FROM bot_subscription_payments

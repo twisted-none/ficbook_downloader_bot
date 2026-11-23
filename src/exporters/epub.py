@@ -26,6 +26,7 @@ ul, ol { margin: 0.8em 0 0.8em 1.5em; padding: 0; }
 li { margin: 0.25em 0; }
 .meta p, .note-title { text-indent: 0; }
 .note-title { font-weight: bold; margin-top: 1.2em; }
+hr { border: 0; border-top: 1px solid currentColor; margin: 1em 0; opacity: 0.55; }
 body.cover-page { margin: 0; padding: 0; text-align: center; }
 .cover { margin: 0; padding: 0; }
 .cover img { display: block; width: auto; height: auto; max-width: 100%; max-height: 95vh; margin: 0 auto; }
@@ -141,6 +142,8 @@ def _render_block_content(node: Tag | NavigableString, images) -> str:
         return f"<p{css_class}>{content}</p>" if content else ""
     if node.name == "br":
         return ""
+    if node.name == "hr":
+        return "<hr />"
     content = _render_inline(node, images)
     return f"<p>{content}</p>" if content else ""
 

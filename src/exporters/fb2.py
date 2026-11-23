@@ -8,6 +8,7 @@ from uuid import uuid5, NAMESPACE_URL
 from bs4 import BeautifulSoup, NavigableString, Tag
 
 from src.core.models import Chapter, Story
+from src.exporters.html_utils import TEXT_SEPARATOR
 from src.exporters.navigation import chapter_id, prepare_chapters
 from src.exporters.xml_text import xml_safe_story
 
@@ -185,6 +186,10 @@ def _consume_node(node: Tag | NavigableString, blocks: list[str], current: list[
         return
     if node.name == "br":
         _flush_paragraph(blocks, current)
+        return
+    if node.name == "hr":
+        _flush_paragraph(blocks, current)
+        blocks.append(f'<p>{TEXT_SEPARATOR}</p>')
         return
     if node.name in BLOCK_TAGS:
         _flush_paragraph(blocks, current)

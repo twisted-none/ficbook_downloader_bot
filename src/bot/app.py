@@ -2576,6 +2576,10 @@ async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
                     BotCommand(command="queue", description="Очередь по платформам"),
                     BotCommand(command="stop", description="Подготовить бота к перезапуску"),
                     BotCommand(command="resume", description="Возобновить скачивания"),
+                    BotCommand(command="subhelp", description="Управление подписками"),
+                    BotCommand(command="substats", description="Статистика подписок"),
+                    BotCommand(command="grant", description="Выдать доступ пользователю"),
+                    BotCommand(command="revoke", description="Отозвать ручной доступ"),
                 ],
                 scope=BotCommandScopeChat(chat_id=admin_chat_id),
             )
