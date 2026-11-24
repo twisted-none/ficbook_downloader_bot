@@ -93,7 +93,8 @@ class PersistentDownloadTests(unittest.IsolatedAsyncioTestCase):
         async def notice(*args):
             admitted.set()
 
-        admin = SimpleNamespace(from_user=SimpleNamespace(id=9), answer=AsyncMock(side_effect=answer))
+        admin = SimpleNamespace(from_user=SimpleNamespace(id=9), chat=SimpleNamespace(id=9),
+                                answer=AsyncMock(side_effect=answer))
         healthy = self.submit('https://fikbooks.ru/readfic/123', healthy_job)
         blocked = self.submit('https://archiveofourown.org/works/123', unavailable_job)
         tasks = [healthy, blocked]

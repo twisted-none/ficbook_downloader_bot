@@ -30,7 +30,7 @@ class DownloadIdentityTests(unittest.TestCase):
         self.assertIn('&lt;Book &amp; title&gt;', result)
         self.assertNotIn('\n', result)
         self.assertLess(len(result), 500)
-        self.assertIn('...', result)
+        self.assertIn('…', result)
 
     def test_url_is_shown_until_title_is_known(self):
         url = 'https://ficbook.net/readfic/123'

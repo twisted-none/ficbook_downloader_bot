@@ -17,6 +17,7 @@ from src.bot.subscriptions import (
     DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, SUBSCRIPTION_ADMIN_BUTTON, search_keyboard_users,
 )
 from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
+from src.bot.presentation import format_choice, shorten_label
 from src.exporters.formats import ALLOWED_FORMATS
 
 CHAPTER_DOWNLOAD_RE = re.compile(r"Скачиваю главы: (?P<current>\d+)/(?P<total>\d+)")
@@ -45,7 +46,7 @@ WELCOME_TEXT = "\n".join(
 )
 
 
-def main_keyboard(*, is_admin: bool = False, has_search: bool = False) -> ReplyKeyboardMarkup:
+def main_keyboard(*, is_admin: bool = False, has_search: bool = False, show_queue: bool = True) -> ReplyKeyboardMarkup:
     keyboard = [[KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="🆘 Поддержка")],
                 [KeyboardButton(text=SUBSCRIBE_BUTTON), KeyboardButton(text=DONATE_BUTTON)]]
     if has_search:
@@ -55,13 +56,16 @@ def main_keyboard(*, is_admin: bool = False, has_search: bool = False) -> ReplyK
         keyboard.append([KeyboardButton(text="/broadcast"), KeyboardButton(text="/queue")])
         keyboard.append([KeyboardButton(text="/stop"), KeyboardButton(text="/resume")])
         keyboard.append([KeyboardButton(text=SUBSCRIPTION_ADMIN_BUTTON), KeyboardButton(text="/substats")])
+    if show_queue:
+        keyboard.append([KeyboardButton(text='📋 Моя очередь')])
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 
 def main_keyboard_for_message(message: Message, admin_chat_id: int | None) -> ReplyKeyboardMarkup:
     user_id = message.from_user.id if message.from_user else None
     is_admin_chat = _is_admin_user(user_id, admin_chat_id) and message.chat.id == admin_chat_id
-    return main_keyboard_for_user(user_id, admin_chat_id if is_admin_chat else None)
+    return main_keyboard(is_admin=is_admin_chat, has_search=user_id in search_keyboard_users,
+                         show_queue=getattr(getattr(message, 'chat', None), 'type', 'private') == 'private')
 
 
 def main_keyboard_for_user(user_id: int | None, admin_chat_id: int | None) -> ReplyKeyboardMarkup:
@@ -104,13 +108,14 @@ def download_error_text(error: str, *, admin_notified: bool = True) -> str:
     return "\n".join(lines)
 
 
-def settings_menu_keyboard(draft: SettingsDraft) -> InlineKeyboardMarkup:
+def settings_menu_keyboard(draft: SettingsDraft, *, profiles=False) -> InlineKeyboardMarkup:
     chapter_text = "✅ Выбор глав" if draft.chapter_selection_enabled else "Выбор глав"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="Форматы файлов", callback_data="settings:section:formats")],
             [InlineKeyboardButton(text="Обложка", callback_data="settings:section:cover")],
             [InlineKeyboardButton(text=chapter_text, callback_data="settings:toggle_chapters")],
+            *([[InlineKeyboardButton(text='Профили читалок', callback_data='reader:list')]] if profiles else []),
             [InlineKeyboardButton(text="Сохранить настройки", callback_data="settings:save:menu")],
         ]
     )
@@ -122,7 +127,7 @@ def settings_formats_keyboard(draft: SettingsDraft) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"{'✅ ' if fmt in selected else ''}{fmt}",
+                    text=format_choice(fmt, fmt in selected),
                     callback_data=f"settings:toggle:{fmt}",
                 )
                 for fmt in ALLOWED_FORMATS
@@ -304,7 +309,7 @@ def download_identity(*, title: str = '', url: str = '') -> str:
     if not value:
         return ''
     if len(value) > 240:
-        value = value[:237] + '...'
+        value = shorten_label(value, 240)
     return f'Название: <b>{escape(value)}</b>' if title else f'Фанфик: {escape(value)}'
 
 

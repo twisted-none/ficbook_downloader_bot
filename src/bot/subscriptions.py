@@ -2,16 +2,18 @@ import asyncio
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape
 from math import ceil
+from secrets import token_urlsafe
 from urllib.parse import urlsplit
 
 from aiogram import F
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, or_f
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
-from src.bot.sessions import ExpiringSet
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, TransactionPartnerUser
+from src.bot.sessions import ExpiringDict, ExpiringSet
+from src.bot.telegram_delivery import TelegramDeliveryError, telegram_delivery
 
 
 SUBSCRIBE_BUTTON = '⭐ Подписка'
@@ -40,6 +42,17 @@ def _activated_keyboard(user_id, admin_chat_id):
     return main_keyboard_for_user(user_id, admin_chat_id)
 
 
+def _renewal_text(value):
+    if value is None:
+        return 'Автопродление Stars — статус не подтверждён.'
+    state = 'включено по данным бота' if value else 'отключено через бота'
+    return f'Автопродление Stars — {state}.'
+
+
+def _renewal_button():
+    return InlineKeyboardButton(text='Отключить автопродление', callback_data='subscription:cancel')
+
+
 async def has_subscription(analytics_store, user_id):
     if user_id is None or getattr(analytics_store, 'subscriptions', None) is None:
         return False
@@ -53,10 +66,9 @@ async def has_subscription(analytics_store, user_id):
 
 def register_subscription_handlers(router):
     private = F.chat.type == 'private'
+    refund_requests: ExpiringDict[str, str] = ExpiringDict(ttl_seconds=600, max_entries=100)
 
-    @router.message(private, or_f(Command('subscribe'), F.text == SUBSCRIBE_BUTTON))
-    async def subscribe(message, analytics_store):
-        user_id = message.from_user.id
+    async def subscription_view(user_id, analytics_store):
         periods = await asyncio.to_thread(analytics_store.subscriptions.access_periods, user_id)
         paid_until = periods['paid_until']
         granted_until = periods['granted_until']
@@ -67,15 +79,22 @@ def register_subscription_handlers(router):
                 '🔎 Поиск с фильтрами на Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб и Litnet.\n'
                 '📚 Поиск по работам автора на Ficbook.\n'
                 '💾 Сохранение наборов поисковых фильтров.\n'
-                '🔔 Follow Story — получай новые главы или всю работу после завершения.\n\n'
+                '🔔 Follow Story — получай новые главы или всю работу после завершения.\n'
+                '📚 Отслеживание новых работ авторов Ficbook.\n'
+                '📱 Профили читалок с отдельными настройками скачивания.\n\n'
                 'Или можешь поддержать меня другими способами и написать мне об этом '
                 '(<a href="https://t.me/twistednone">@twistednone</a>), для этого загляни в раздел '
                 '«🪙 Поддержать автора» или открой /donate.\n'
                 'По вопросам оплаты напиши /paysupport.')
         if paid_until:
             text += f'\n\nОплачено до {paid_until.astimezone(timezone.utc):%d.%m.%Y} (UTC).'
-            rows.append([InlineKeyboardButton(text='Отключить автопродление', callback_data='subscription:cancel')])
+            renewal = periods.get('renewal_enabled')
+            text += '\n' + _renewal_text(renewal)
+            if renewal is not False:
+                rows.append([_renewal_button()])
         else:
+            if granted_until or periods['permanent']:
+                text += '\n\nУ доступа, выданного вручную, нет автопродления.'
             rows.append([InlineKeyboardButton(text='Оформить за 50 ⭐', callback_data='subscription:buy')])
         if periods['permanent']:
             search_keyboard_users.add(user_id)
@@ -88,7 +107,12 @@ def register_subscription_handlers(router):
         else:
             search_keyboard_users.discard(user_id)
             text += '\n\nСейчас подписка не активна.'
-        await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return text, InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+    @router.message(private, or_f(Command('subscribe'), F.text == SUBSCRIBE_BUTTON))
+    async def subscribe(message, analytics_store):
+        text, markup = await subscription_view(message.from_user.id, analytics_store)
+        await message.answer(text, reply_markup=markup)
 
     @router.message(private, or_f(Command('donate'), F.text == DONATE_BUTTON))
     async def donate(message):
@@ -118,24 +142,47 @@ def register_subscription_handlers(router):
     @router.callback_query(F.data == 'subscription:buy', F.message.chat.type == 'private')
     async def buy(callback, analytics_store):
         user_id = callback.from_user.id
-        if callback.message.chat.id != user_id or await asyncio.to_thread(analytics_store.subscriptions.paid_period, user_id):
+        if callback.message.chat.id != user_id:
+            await callback.answer('Открой /subscribe в личном чате с ботом.', show_alert=True)
+            return
+        store = analytics_store.subscriptions
+        if await asyncio.to_thread(store.paid_period, user_id):
             await callback.answer('Оплаченный период уже действует.', show_alert=True)
             return
+        claim = token_urlsafe(12)
+        acquired, url = await asyncio.to_thread(store.claim_invoice, user_id, claim)
+        if not acquired and url is None:
+            await callback.answer('Уже готовлю ссылку на оплату. Если она не появится, попробуй через две минуты.')
+            return
+        try:
+            if acquired:
+                try:
+                    url = await callback.bot.create_invoice_link(
+                        title='Подписка FicBook Download Bot', description='30 дней доступа с автопродлением.',
+                        payload=_payload(user_id), currency='XTR', prices=[LabeledPrice(label='30 дней', amount=PRICE)],
+                        subscription_period=PERIOD,
+                    )
+                except TelegramAPIError:
+                    await asyncio.to_thread(store.release_invoice, user_id, claim)
+                    raise
+                if not await asyncio.to_thread(store.store_invoice, user_id, claim, url):
+                    await callback.answer('Состояние заказа изменилось. Открой /subscribe заново.', show_alert=True)
+                    return
+            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Перейти к оплате', url=url)]])
+            await callback.message.edit_reply_markup(reply_markup=markup)
+        except TelegramAPIError as error:
+            if not (isinstance(error, TelegramBadRequest) and 'message is not modified' in error.message.lower()):
+                logger.warning('Could not show Stars subscription invoice: %s', type(error).__name__)
+                await callback.answer('Не удалось показать ссылку. Попробуй ещё раз через /subscribe.', show_alert=True)
+                return
         await callback.answer()
-        url = await callback.bot.create_invoice_link(
-            title='Подписка FicBook Download Bot', description='30 дней доступа с автопродлением.',
-            payload=_payload(user_id), currency='XTR', prices=[LabeledPrice(label='30 дней', amount=PRICE)],
-            subscription_period=PERIOD,
-        )
-        await callback.message.answer('Стоимость 50 ⭐ за 30 дней. Подписка продлевается автоматически.',
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Перейти к оплате', url=url)]]))
 
     @router.pre_checkout_query(F.invoice_payload.startswith('subscription:v1:'))
     async def checkout(query, analytics_store):
         user_id = query.from_user.id
         valid = query.invoice_payload == _payload(user_id) and query.currency == 'XTR' and query.total_amount == PRICE
         try:
-            available = valid and await asyncio.to_thread(analytics_store.subscriptions.reserve_checkout, user_id)
+            available = valid and await asyncio.to_thread(analytics_store.subscriptions.reserve_checkout, user_id, query.id)
         except Exception:
             logger.exception('Subscription checkout lookup failed')
             available = False
@@ -156,6 +203,9 @@ def register_subscription_handlers(router):
             keyboard = _activated_keyboard(message.from_user.id, admin_chat_id)
             try:
                 await message.answer('⭐ Оплата подтверждена. Подписка активна.', reply_markup=keyboard)
+                if payment.is_first_recurring:
+                    await message.answer(_renewal_text(True), reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[_renewal_button()]]))
             except TelegramAPIError as error:
                 logger.warning('Could not send Stars subscription confirmation: %s', type(error).__name__)
 
@@ -173,9 +223,108 @@ def register_subscription_handlers(router):
         if callback.message.chat.id != user_id or not charge:
             await callback.answer('Оплаченная подписка недоступна.', show_alert=True)
             return
-        await callback.bot.edit_user_star_subscription(
-            user_id=user_id, telegram_payment_charge_id=charge['charge_id'], is_canceled=True)
+        if charge.get('renewal_enabled') is False:
+            await callback.answer('Автопродление уже отключено.', show_alert=True)
+            return
+        try:
+            await callback.bot.edit_user_star_subscription(
+                user_id=user_id, telegram_payment_charge_id=charge['charge_id'], is_canceled=True)
+        except TelegramAPIError as error:
+            logger.warning('Could not cancel Stars subscription auto-renewal: %s', type(error).__name__)
+            await callback.answer('Не удалось подтвердить отключение. Попробуй позже или напиши в /paysupport.',
+                                  show_alert=True)
+            return
+        await asyncio.to_thread(analytics_store.subscriptions.set_renewal_disabled, charge['charge_id'], user_id)
         await callback.answer('Автопродление отключено. Доступ действует до конца оплаченного периода.', show_alert=True)
+        text, markup = await subscription_view(user_id, analytics_store)
+        await callback.message.edit_text(text, reply_markup=markup)
+
+    @router.message(private, Command('starrefund'))
+    async def request_refund(message, command, analytics_store, admin_chat_id):
+        if not _is_subscription_admin(message, admin_chat_id):
+            return
+        charge = (command.args or '').strip()
+        if not charge or len(charge) > 200 or not charge.isprintable() or any(c.isspace() for c in charge):
+            await message.answer('Укажи идентификатор платежа: /starrefund ID_платежа.')
+            return
+        rows = await asyncio.to_thread(analytics_store.subscriptions.charge_statuses, [charge])
+        row = rows.get(charge)
+        if not row or row['refunded']:
+            await message.answer('Платёж отсутствует в базе или уже возвращён.')
+            return
+        token = token_urlsafe(9)
+        refund_requests[token] = charge
+        button = InlineKeyboardButton(text='Подтвердить возврат', callback_data=f'starrefund:{token}')
+        await message.answer(f'Вернуть 50 ⭐ пользователю {row["user_id"]} за платёж <code>{escape(charge)}</code>?',
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]))
+
+    @router.callback_query(F.data.startswith('starrefund:'), F.message.chat.type == 'private')
+    async def confirm_refund(callback, analytics_store, admin_chat_id):
+        if not admin_chat_id or callback.from_user.id != callback.message.chat.id or callback.from_user.id != admin_chat_id:
+            await callback.answer('Недоступно.', show_alert=True)
+            return
+        token = callback.data.split(':', 1)[1]
+        charge = refund_requests.pop(token, None)
+        if charge is None:
+            await callback.answer('Подтверждение устарело.', show_alert=True)
+            return
+        store = analytics_store.subscriptions
+        row = (await asyncio.to_thread(store.charge_statuses, [charge])).get(charge)
+        if not row or row['refunded']:
+            await callback.answer('Платёж отсутствует или уже возвращён.', show_alert=True)
+            return
+        await callback.answer()
+        try:
+            await callback.bot.refund_star_payment(user_id=row['user_id'], telegram_payment_charge_id=charge)
+        except TelegramAPIError as error:
+            logger.warning('Could not confirm Stars refund: %s', type(error).__name__)
+            await callback.message.edit_text('Telegram не подтвердил возврат. Проверь платёж через /starcheck.')
+            return
+        await asyncio.to_thread(store.refund, charge, row['user_id'])
+        await callback.message.edit_text('Возврат 50 ⭐ подтверждён.')
+
+    @router.message(private, Command('starcheck'))
+    async def check_payments(message, command, analytics_store, admin_chat_id):
+        if not _is_subscription_admin(message, admin_chat_id):
+            return
+        value = (command.args or '0').strip()
+        if not re.fullmatch(r'[0-9]{1,8}', value):
+            await message.answer('Использование: /starcheck или /starcheck смещение.')
+            return
+        offset = int(value)
+        try:
+            page = await message.bot.get_star_transactions(offset=offset, limit=100)
+        except TelegramAPIError:
+            await message.answer('Не удалось получить операции Stars из Telegram.')
+            return
+        transactions = []
+        for item in page.transactions:
+            partner = item.source or item.receiver
+            if not isinstance(partner, TransactionPartnerUser) or abs(item.amount) != PRICE:
+                continue
+            if partner.transaction_type != 'invoice_payment':
+                continue
+            is_refund = item.source is None
+            matches = partner.invoice_payload == _payload(partner.user.id)
+            if matches or is_refund and partner.invoice_payload is None:
+                transactions.append((item.id, partner.user.id, is_refund, matches))
+        rows = await asyncio.to_thread(analytics_store.subscriptions.charge_statuses,
+                                       [item[0] for item in transactions]) if transactions else {}
+        discrepancies = []
+        for charge, user_id, is_refund, matches in transactions:
+            row = rows.get(charge)
+            if not matches and (not row or row['user_id'] != user_id):
+                continue
+            if not row or row['user_id'] != user_id or is_refund and not row['refunded']:
+                kind = 'возврат' if is_refund else 'платёж'
+                discrepancies.append(f'{kind} · {user_id} · <code>{escape(charge[:150])}</code>')
+        lines = [f'Проверено операций: {len(page.transactions)}. Расхождений: {len(discrepancies)}.']
+        lines.extend(discrepancies[:12])
+        if len(discrepancies) > 12:
+            lines.append('Показаны первые 12 расхождений на этой странице.')
+        if len(page.transactions) == 100:
+            lines.append(f'Следующая страница — /starcheck {offset + 100}.')
+        await message.answer('\n'.join(lines))
 
     @router.message(private, or_f(Command('subhelp'), F.text == SUBSCRIPTION_ADMIN_BUTTON))
     async def subscription_help(message, admin_chat_id):
@@ -189,6 +338,8 @@ def register_subscription_handlers(router):
             '<code>/grant @username forever</code> — выдать бессрочный доступ по Telegram-имени.\n'
             '<code>/revoke 123456789</code> — отозвать доступ, выданный вручную.\n'
             '/substats — показать число активных подписок.\n\n'
+            '/starcheck — сверить операции Stars с базой.\n'
+            '<code>/starrefund ID_платежа</code> — запросить возврат Stars.\n\n'
             'Подставь Telegram ID или имя пользователя. Для выдачи по имени пользователь должен написать боту.'
         )
 
@@ -244,3 +395,34 @@ def register_subscription_handlers(router):
         else:
             await asyncio.to_thread(analytics_store.subscriptions.revoke, user_id)
             await message.answer(f'Ручной доступ пользователя {user_id} отозван.')
+
+
+async def send_subscription_reminders(bot, store):
+    moscow = timezone(timedelta(hours=3))
+    for row in await asyncio.to_thread(store.reminders_due):
+        user_id, expires_at = row['user_id'], row['expires_at']
+        if not await asyncio.to_thread(store.claim_reminder, user_id, expires_at):
+            continue
+        renewal = (_renewal_text(row['renewal_enabled']) if row['paid_until']
+                   else 'У доступа, выданного вручную, нет автопродления.')
+        expires = expires_at.astimezone(moscow)
+        text = (f'⭐ Текущий срок доступа закончится {expires:%d.%m.%Y в %H:%M} по Москве.\n'
+                f'{renewal}\nПроверить подписку можно через /subscribe.')
+        try:
+            await telegram_delivery.call(bot.id, user_id, lambda: bot.send_message(user_id, text))
+        except (TelegramForbiddenError, TelegramBadRequest):
+            logger.info('Could not deliver subscription reminder to an unavailable chat')
+        except (TelegramAPIError, TelegramDeliveryError):
+            await asyncio.to_thread(store.release_reminder, user_id, expires_at)
+            logger.warning('Subscription reminder deferred after a Telegram error')
+            continue
+        await asyncio.to_thread(store.complete_reminder, user_id, expires_at)
+
+
+async def subscription_reminder_loop(bot, store):
+    while True:
+        try:
+            await send_subscription_reminders(bot, store)
+        except Exception:
+            logger.exception('Subscription reminder check failed')
+        await asyncio.sleep(15 * 60)

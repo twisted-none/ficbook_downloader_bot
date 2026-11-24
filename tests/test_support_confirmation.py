@@ -20,7 +20,7 @@ class SupportConfirmationTests(unittest.IsolatedAsyncioTestCase):
         app._chapter_waiting.clear()
         self.prompt = SimpleNamespace(message_id=50, chat=SimpleNamespace(id=10), edit_reply_markup=AsyncMock(), delete=AsyncMock())
         self.message = SimpleNamespace(
-            message_id=1, chat=SimpleNamespace(id=10), text="Жалоба: https://ficbook.net/readfic/123",
+            message_id=1, chat=SimpleNamespace(id=10, type='private'), text="Жалоба: https://ficbook.net/readfic/123",
             from_user=SimpleNamespace(id=10), answer=AsyncMock(return_value=self.prompt),
         )
         self.dependencies = dict(ficbook_client=object(), admin_chat_id=100, alert_bot=None,
@@ -40,7 +40,7 @@ class SupportConfirmationTests(unittest.IsolatedAsyncioTestCase):
                 async def dispatched(*args, **kwargs):
                     keyboard = self.message.answer.call_args.kwargs["reply_markup"]
                     labels = [button.text for row in keyboard.keyboard for button in row]
-                    self.assertEqual(labels, ["⚙️ Настройки", "🆘 Поддержка", "⭐ Подписка", "🪙 Поддержать автора монетой"])
+                    self.assertEqual(labels, ["⚙️ Настройки", "🆘 Поддержка", "⭐ Подписка", "🪙 Поддержать автора монетой", "📋 Моя очередь"])
                 with patch.object(app, "_send_support_message", new=AsyncMock(side_effect=dispatched)), patch.object(
                     app, "on_link", new=AsyncMock(side_effect=dispatched)
                 ):
@@ -57,7 +57,7 @@ class SupportConfirmationTests(unittest.IsolatedAsyncioTestCase):
             download.assert_awaited_once()
         keyboard = self.message.answer.call_args.kwargs["reply_markup"]
         self.assertEqual([button.text for row in keyboard.keyboard for button in row],
-                         ["⚙️ Настройки", "🆘 Поддержка", "⭐ Подписка", "🪙 Поддержать автора монетой"])
+                         ["⚙️ Настройки", "🆘 Поддержка", "⭐ Подписка", "🪙 Поддержать автора монетой", "📋 Моя очередь"])
 
     def callback(self, action, user_id=10, message=None):
         return SimpleNamespace(data="support:" + action, from_user=SimpleNamespace(id=user_id),

@@ -58,7 +58,8 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         dispatcher.start_polling = AsyncMock(side_effect=lambda *args, **kwargs: None)
         dispatcher.stop_polling = AsyncMock()
         bot = SimpleNamespace(id=1, session=SimpleNamespace(close=AsyncMock(side_effect=lambda: events.append('session_close'))))
-        analytics = SimpleNamespace(alert_retries=object(), close=Mock(side_effect=lambda: events.append('database_close')))
+        analytics = SimpleNamespace(alert_retries=object(), subscriptions=object(),
+                                    close=Mock(side_effect=lambda: events.append('database_close')))
         from tempfile import TemporaryDirectory
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -79,6 +80,7 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(app, '_set_bot_commands', AsyncMock()), \
                 patch.object(app, 'run_metrics_server', side_effect=background), \
                 patch.object(app, 'run_history_retention', side_effect=background), \
+                patch.object(app, 'subscription_reminder_loop', side_effect=background), \
                 patch.object(app, '_expire_sessions', side_effect=background), \
                 patch.object(app, 'close_download_workers', side_effect=lambda: events.append('pool_close')):
             await app.run_bot(settings)

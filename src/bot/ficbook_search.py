@@ -9,6 +9,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from src.bot.sessions import ExpiringDict
 from src.bot.subscriptions import has_subscription
+from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, clear_lookup_status, lookup_status, shorten_label
+from src.core.text import is_printable_text
 from src.core.download_queue import AO3ReadPausedError, QueueFullError
 from src.core.limits import ResourceLimitError, run_worker
 from src.sources.catalog_filters import CATALOG_GROUPS, catalog_options, catalog_params
@@ -36,6 +38,7 @@ class Form:
     page: int = 1
     options: tuple[Option, ...] = ()
     more: bool = False
+    lookup_failed: bool = False
     draft: list[Option] = field(default_factory=list)
     pending_character: Option | None = None
     presets: list | None = None
@@ -63,6 +66,7 @@ class Form:
     def open(self, group=None, index=None):
         self.group, self.index = group, index
         self.query, self.page, self.options, self.more = '', 1, (), False
+        self.lookup_failed = False
         self.draft.clear()
         self.pending_character = None
         self.presets, self.naming_preset = None, False
@@ -94,7 +98,7 @@ def clear_form(message):
 
 def _render(form):
     def button(label, action, index=0):
-        return InlineKeyboardButton(text=label[:64], callback_data=f'fbfind:{form.token}:{action}:{index}')
+        return InlineKeyboardButton(text=shorten_label(label), callback_data=f'fbfind:{form.token}:{action}:{index}')
 
     rows = []
     if form.naming_preset:
@@ -159,9 +163,11 @@ def _render(form):
                 elif item.kind == 'suggest_multi' and form.source in {'ranobelib', 'litnet', 'ao3_tags'} and not form.accepts_literal:
                     rows.append([button('Показать варианты', 'suggest')])
                 if form.query and form.accepts_literal:
-                    label = form.query if len(form.query) <= 35 else form.query[:34] + '…'
+                    label = shorten_label(form.query, 35)
                     rows.append([button(f'Добавить «{label}»', 'literal')])
-                if form.query and not form.options:
+                if form.lookup_failed:
+                    title += '\nПодсказки недоступны. Можно добавить введённое название.'
+                elif form.query and not form.options:
                     title += '\nСовпадений нет.'
                 for index, option in enumerate(form.options[:_SUGGESTION_LIMIT]):
                     label = f'{option.label} · {option.detail}' if option.detail else option.label
@@ -170,9 +176,9 @@ def _render(form):
                     rows.append([button(label, 'pick', index)])
                 arrows = []
                 if form.page > 1:
-                    arrows.append(button('← Предыдущие', 'lookup', form.page - 1))
+                    arrows.append(button(PREVIOUS_PAGE, 'lookup', form.page - 1))
                 if form.more:
-                    arrows.append(button('Следующие →', 'lookup', form.page + 1))
+                    arrows.append(button(NEXT_PAGE, 'lookup', form.page + 1))
                 if arrows:
                     rows.append(arrows)
             else:
@@ -262,6 +268,7 @@ async def _lookup(form, queue, user_id, query, page):
                 catalog_options, form.source, form.item.key, term, form.filters.entries.copy(), page=page), user_id)
     form.options, form.more = options, more
     form.query, form.page = query, page
+    form.lookup_failed = False
 
 
 def _remove_pairings(form, removed=None):
@@ -302,6 +309,7 @@ def register_ficbook_search(router, show):
         if form is None or form.busy:
             return
         form.busy = True
+        status = None
         try:
             if not await has_subscription(analytics_store, key[1]):
                 clear_form(message)
@@ -310,7 +318,7 @@ def register_ficbook_search(router, show):
             value = message.text.strip()
             item = form.item
             if form.naming_preset:
-                if not 1 <= len(value) <= 40 or not value.isprintable():
+                if not 1 <= len(value) <= 40 or not is_printable_text(value):
                     raise FicbookSearchError('Введи название длиной от 1 до 40 символов.')
                 library = _preset_library(download_queues)
                 existing = library.presets(key[1], form.source)
@@ -320,23 +328,23 @@ def register_ficbook_search(router, show):
                 form.open()
                 await message.answer(f'Набор «{escape(value)}» сохранён.')
             elif form.pending_character is not None:
-                if not 1 <= len(value) <= 30 or not value.isprintable() or '---' in value:
+                if not 1 <= len(value) <= 30 or not is_printable_text(value) or '---' in value:
                     raise FicbookSearchError('Введи имя оригинального персонажа длиной до 30 символов.')
                 modifier, _ = _modifier(form.query)
                 form.draft.append(Option(form.pending_character.value, modifier + value))
                 form.pending_character = None
                 form.query, form.page, form.options, form.more = '', 1, (), False
             elif item is not None and item.kind in _LOOKUP_KINDS:
-                if not 1 <= len(value) <= 100 or not value.isprintable():
+                if not 1 <= len(value) <= 100 or not is_printable_text(value):
                     raise FicbookSearchError('Введи от 1 до 100 символов для поиска.')
+                status = await lookup_status(message, 'Загружаю подсказки…')
+                form.lookup_failed = False
                 if form.accepts_literal:
                     form.query, form.page, form.options, form.more = value, 1, (), False
                     try:
                         await _lookup(form, download_queues, key[1], value, 1)
-                    except AO3ReadPausedError as error:
-                        await message.answer(f'{escape(str(error))} Можно добавить введённое название.')
-                    except FicbookSearchError:
-                        await message.answer('Подсказки недоступны. Можно добавить введённое название.')
+                    except (AO3ReadPausedError, FicbookSearchError):
+                        form.lookup_failed = True
                 else:
                     await _lookup(form, download_queues, key[1], value, 1)
             else:
@@ -349,6 +357,7 @@ def register_ficbook_search(router, show):
             await message.answer(escape(str(error)))
         finally:
             form.busy = False
+            await clear_lookup_status(status)
 
     @router.callback_query(F.data.startswith('fbfind:'))
     async def edit_filter(callback, analytics_store, download_queues):
@@ -370,6 +379,7 @@ def register_ficbook_search(router, show):
             await callback.answer('Предыдущий запрос ещё выполняется.')
             return
         form.busy = True
+        status = None
         try:
             if not await has_subscription(analytics_store, key[1]):
                 await callback.answer('Поиск доступен по подписке.', show_alert=True)
@@ -396,6 +406,7 @@ def register_ficbook_search(router, show):
                         library.delete_preset(key[1], form.source, index)
                     form.presets = library.presets(key[1], form.source)
             elif action == 'run' and form.group is None:
+                status = await lookup_status(callback.message, 'Ищу работы на площадке…')
                 source = SEARCH_SOURCES[form.source]
                 title = form.filters.entries.get(source.title_field, ())
                 snapshot = FicbookSearch(form.filters.entries.copy())
@@ -422,6 +433,7 @@ def register_ficbook_search(router, show):
             await callback.message.answer(escape(str(error)))
         finally:
             form.busy = False
+            await clear_lookup_status(status)
 
 
 def _edit(form, action, index):

@@ -12,6 +12,7 @@ from urllib.request import Request
 from bs4 import BeautifulSoup
 
 from src.core.limits import bounded_operation, read_bounded, request_timeout
+from src.core.text import is_printable_text
 from src.sources.safe_http import build_safe_opener, require_https_url
 
 
@@ -157,7 +158,7 @@ class FicbookSearch:
 
 def parse_value(item, value):
     value = value.strip()
-    if not value or len(value) > item.limit or not value.isprintable():
+    if not value or len(value) > item.limit or not is_printable_text(value):
         raise FicbookSearchError(f'Введи значение длиной до {item.limit} символов.')
     if item.kind == 'number' and (not re.fullmatch(r'[0-9]{1,9}', value) or int(value) > item.limit):
         raise FicbookSearchError(f'Введи целое число от 0 до {item.limit}.')

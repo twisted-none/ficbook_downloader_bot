@@ -16,6 +16,8 @@ from aiogram.filters import Command, or_f
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from src.bot.sessions import ExpiringDict
+from src.bot.presentation import (NEXT_PAGE, PREVIOUS_PAGE, clear_lookup_status, format_choice,
+                                  lookup_result, lookup_status, shorten_label)
 from src.bot.subscriptions import has_subscription
 from src.core.download_queue import AO3ReadPausedError, QueueFullError
 from src.core.limits import ResourceLimitError, run_worker
@@ -124,10 +126,10 @@ def _markup(rows):
 
 
 def _wizard(draft):
-    label = f'<b>{escape(draft.title[:180])}</b>\n{escape(draft.author[:150])}\n\n'
+    label = f'<b>{escape(shorten_label(draft.title, 180))}</b>\n{escape(shorten_label(draft.author, 150))}\n\n'
     action = lambda name: f'{draft.token}:{name}'
     if draft.stage == 'formats':
-        choices = [_option(('✓ ' if fmt in draft.formats else '') + fmt.upper(), 'draft', action(fmt))
+        choices = [_option(format_choice(fmt, fmt in draft.formats), 'draft', action(fmt))
                    for fmt in ALLOWED_FORMATS]
         text, rows = 'В каких форматах присылать работу?', [choices[:3], choices[3:],
                      [_option('Далее', 'draft', action('formats'))]]
@@ -144,13 +146,13 @@ def _list_page(library, user_id, page, *, subscribed=True):
     follows = library.follows(user_id)
     page = min(max(0, page), max(0, (len(follows) - 1) // _PAGE_SIZE))
     start = page * _PAGE_SIZE
-    rows = [[_option(row['title'][:55] + (' · пауза' if row['paused'] else ''), 'view', row['id'])]
+    rows = [[_option(shorten_label(row['title'], 55) + (' · пауза' if row['paused'] else ''), 'view', row['id'])]
             for row in follows[start:start + _PAGE_SIZE]]
     arrows = []
     if page:
-        arrows.append(_option('←', 'list', page - 1))
+        arrows.append(_option(PREVIOUS_PAGE, 'list', page - 1))
     if start + _PAGE_SIZE < len(follows):
-        arrows.append(_option('→', 'list', page + 1))
+        arrows.append(_option(NEXT_PAGE, 'list', page + 1))
     if arrows:
         rows.append(arrows)
     if subscribed:
@@ -158,6 +160,7 @@ def _list_page(library, user_id, page, *, subscribed=True):
     text = '<b>Following</b>\nВыбери работу.' if follows else '<b>Following</b>\nТы пока не отслеживаешь работы.'
     if not subscribed:
         text += '\n\nПроверки приостановлены до продления подписки. Подробнее в /subscribe.'
+    text += '\nАвторы Ficbook — /authors.'
     return text, _markup(rows) if rows else None
 
 
@@ -165,7 +168,7 @@ def _detail(row):
     state = 'На паузе' if row['paused'] else 'Полная работа доставлена' if row['completed'] else row['status']
     if not state and row['options']['mode'] == 'complete':
         state = 'Жду подтверждения завершения на сайте'
-    text = (f'<b>{escape(row["title"][:180])}</b>\n{escape(state or "Отслеживается")}\n'
+    text = (f'<b>{escape(shorten_label(row["title"], 180))}</b>\n{escape(state or "Отслеживается")}\n'
             f'{escape(MODES[row["options"]["mode"]])}\n'
             + ', '.join(value.upper() for value in row['options']['formats']))
     return text, _markup([
@@ -212,6 +215,7 @@ def register_follow_handlers(router):
         if not draft or draft.stage != 'url':
             return
         draft.stage = 'loading'
+        status = None
         try:
             if not await has_subscription(analytics_store, user_id):
                 clear_follow_input(message)
@@ -223,11 +227,13 @@ def register_follow_handlers(router):
             url = follow_url(url)
             if any(row['url'] == url for row in download_queues.saved_jobs.library.follows(user_id)):
                 raise ValueError('Ты уже отслеживаешь эту работу. Открой /following, чтобы изменить настройки.')
+            status = await lookup_status(message, 'Загружаю сведения о работе и список глав…')
             preview = await _probe(download_queues, ficbook_client, url, user_id=user_id)
             settings = await asyncio.to_thread(analytics_store.get_user_download_settings, user_id)
             if not preview.chapters:
                 raise ValueError('Пока не удалось получить список глав этой работы.')
             if _drafts.get(user_id) is not draft:
+                await clear_lookup_status(status)
                 return
             if site_key(url) == 'www.wattpad.com' and site_key(preview.source_url) == 'www.wattpad.com':
                 url = follow_url(preview.source_url)
@@ -238,11 +244,13 @@ def register_follow_handlers(router):
             draft.formats, draft.cover_enabled, draft.opening_page = settings.formats, settings.cover_enabled, settings.opening_page
             draft.stage = 'formats'
             text, markup = _wizard(draft)
-            await message.answer(text, reply_markup=markup)
+            await lookup_result(message, status, text, reply_markup=markup)
         except (FicbookError, QueueFullError, ResourceLimitError, AO3ReadPausedError, ValueError) as error:
             if _drafts.get(user_id) is draft:
                 draft.stage = 'url'
-                await message.answer(escape(getattr(error, 'user_message', None) or str(error)))
+                await lookup_result(message, status, escape(getattr(error, 'user_message', None) or str(error)))
+            else:
+                await clear_lookup_status(status)
 
     @router.callback_query(F.data.startswith('follow:'))
     async def select(callback, analytics_store, download_queues, enqueue_follow=None):
@@ -335,7 +343,7 @@ async def _draft_action(value, user_id, analytics, library, enqueue, callback):
             await callback.answer('Можно отслеживать до 100 работ.', show_alert=True)
             return None
         options['initial_pending'] = draft.initial
-        follow_id = library.add_follow(user_id, draft.url, draft.title[:180], options, draft.current, draft.status)
+        follow_id = library.add_follow(user_id, draft.url, shorten_label(draft.title, 180), options, draft.current, draft.status)
         if follow_id is not None and draft.initial and enqueue is not None:
             row = library.follow(follow_id, user_id)
             enqueued = enqueue(row, None, draft.current, action == 'complete' and draft.status.casefold() in _COMPLETE)

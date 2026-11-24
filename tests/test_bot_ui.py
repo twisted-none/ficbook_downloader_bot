@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 
 from src.bot.subscriptions import SUBSCRIPTION_ADMIN_BUTTON
+from src.bot.presentation import shorten_label
+from src.core.text import is_printable_text
 from src.bot.ui import (
     WELCOME_TEXT, active_download_status, duration_text, main_keyboard, main_keyboard_for_message,
     queue_status, sending_status,
@@ -11,6 +13,13 @@ from src.bot.ui import (
 
 
 class BotUiTests(unittest.TestCase):
+    def test_text_supports_apostrophes_rtl_and_complete_emoji_sequences(self):
+        self.assertTrue(is_printable_text("O'Neil · שלום · 👩🏽‍💻 · 🇬🇧"))
+        for emoji in ['👩🏽‍💻', '🇬🇧', '❤️', 'א\u05b8']:
+            for position in range(1, len(emoji)):
+                prefix = 'a' * (63 - position)
+                self.assertEqual(shorten_label(prefix + emoji + 'שלום'), prefix + '…')
+
     def test_admin_commands_are_only_on_admin_keyboard(self) -> None:
         user_buttons = {button.text for row in main_keyboard().keyboard for button in row}
         admin_buttons = {button.text for row in main_keyboard(is_admin=True).keyboard for button in row}

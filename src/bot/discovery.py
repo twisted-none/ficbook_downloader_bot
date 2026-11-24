@@ -9,6 +9,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPrevie
 from src.bot.ficbook_search import clear_form, register_ficbook_search, start_form
 from src.bot.sessions import ExpiringDict
 from src.bot.subscriptions import SEARCH_BUTTON, has_subscription
+from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, lookup_result, lookup_status, shorten_label
+from src.bot.author_watch import subscribe_author
 from src.core.download_queue import BATCH_LIMIT, QueueFullError
 from src.core.limits import ResourceLimitError, run_worker
 from src.sources.catalog_filters import CATALOG_GROUPS
@@ -54,24 +56,26 @@ def _page(view, token, page, premium):
         rows.append([InlineKeyboardButton(text=text, callback_data=f'works:{token}:all:0')])
     for index, work in enumerate(visible, start):
         lines.append(f'{index + 1}. <a href="{escape(work.url, quote=True)}">{escape(work.title)}</a>')
-        rows.append([InlineKeyboardButton(text=work.title[:64], callback_data=f'works:{token}:get:{index}')])
+        rows.append([InlineKeyboardButton(text=shorten_label(work.title), callback_data=f'works:{token}:get:{index}')])
     arrows = []
     if page:
-        arrows.append(InlineKeyboardButton(text='⬅️', callback_data=f'works:{token}:page:{page - 1}'))
+        arrows.append(InlineKeyboardButton(text=PREVIOUS_PAGE, callback_data=f'works:{token}:page:{page - 1}'))
     if start + PAGE_SIZE < len(works.works):
-        arrows.append(InlineKeyboardButton(text='➡️', callback_data=f'works:{token}:page:{page + 1}'))
+        arrows.append(InlineKeyboardButton(text=NEXT_PAGE, callback_data=f'works:{token}:page:{page + 1}'))
     if arrows:
         rows.append(arrows)
     if view.author and premium:
         rows.append([InlineKeyboardButton(text='🔎 Поиск по работам автора', callback_data=f'works:{token}:find:0')])
+        if view.chat_id == view.user_id:
+            rows.append([InlineKeyboardButton(text='🔔 Следить за автором', callback_data=f'works:{token}:watch:0')])
     return '\n'.join(lines), _markup(rows) if rows else None
 
 
-async def _show(message, user_id, works, *, author=False, premium=False, premium_only=False):
+async def _show(message, user_id, works, *, author=False, premium=False, premium_only=False, status=None):
     token = token_urlsafe(8)
     view = ResultsView(user_id, message.chat.id, works, author, premium_only)
     text, markup = _page(view, token, 0, premium)
-    await message.answer(text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+    await lookup_result(message, status, text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
     _views[token] = view
 
 
@@ -159,17 +163,19 @@ def register_discovery_handlers(router, download, download_batch):
             _inputs[(message.chat.id, user_id)] = session
             await message.answer('Введи название длиной от 1 до 160 символов.')
             return
+        status = None
         try:
             if session.author:
                 origin = session.author
                 works = WorkList(f'{origin.title} · {title}', origin.url, tuple(
                     work for work in origin.works if title.casefold() in work.title.casefold()), origin.complete)
             else:
+                status = await lookup_status(message, 'Ищу работы на площадке…')
                 works = await download_queues.run_preview(
                     lambda: run_worker(search_works, source, title, session.filters), user_id=user_id)
-            await _show(message, user_id, works, premium_only=True)
+            await _show(message, user_id, works, premium_only=True, status=status)
         except (DiscoveryError, ResourceLimitError, QueueFullError) as error:
-            await message.answer(escape(str(error)))
+            await lookup_result(message, status, escape(str(error)))
 
     @router.callback_query(F.data.startswith('works:'))
     async def choose(callback, analytics_store, ficbook_client, admin_chat_id, alert_bot,
@@ -186,8 +192,14 @@ def register_discovery_handlers(router, download, download_batch):
             await callback.answer('Этот список недоступен. Открой его заново.', show_alert=True)
             return
         premium = await has_subscription(analytics_store, view.user_id)
-        if (view.premium_only or operation == 'find') and not premium:
+        if (view.premium_only or operation in {'find', 'watch'}) and not premium:
             await callback.answer('Поиск доступен по подписке.', show_alert=True)
+            return
+        if operation == 'watch' and view.author and view.chat_id == view.user_id:
+            saved = getattr(download_queues, 'saved_jobs', None)
+            text = (subscribe_author(saved.library, view.user_id, view.works) if saved is not None else
+                    'Отслеживание авторов временно недоступно.')
+            await callback.answer(text, show_alert=True)
             return
         if operation == 'page' and index * PAGE_SIZE < len(view.works.works):
             text, markup = _page(view, token, index, premium)

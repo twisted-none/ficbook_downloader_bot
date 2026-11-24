@@ -30,6 +30,8 @@ class SessionHandlerTests(unittest.IsolatedAsyncioTestCase):
             ('/search', SEARCH_BUTTON): 'start_search',
             ('/follow', FOLLOW_BUTTON): 'start',
             ('/following', FOLLOWING_BUTTON): 'following',
+            ('/authors',): 'authors',
+            ('/myqueue', '📋 Моя очередь'): 'on_my_queue',
             ('/subhelp', SUBSCRIPTION_ADMIN_BUTTON): 'subscription_help',
             ('/substats',): 'subscription_stats',
             ('https://ficbook.net/readfic/123',): 'on_link',

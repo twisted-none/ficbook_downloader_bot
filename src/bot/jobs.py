@@ -41,6 +41,7 @@ class ActiveJob:
     owner: asyncio.Task | None = None
     started: bool = False
     waiting_for_site: bool = False
+    title: str = ''
 
 
 current_job: ContextVar[ActiveJob | None] = ContextVar('active_download_job', default=None)
@@ -64,6 +65,10 @@ class JobRegistry:
 
     def get(self, token: str) -> ActiveJob | None:
         return self._jobs.get(token)
+
+    def for_chat(self, user_id: int, chat_id: int):
+        return [job for job in self._jobs.values() if job.user_id == user_id and job.chat_id == chat_id
+                and job.parent is None and not job.cancel_requested]
 
     def cancel(self, token: str, user_id: int, chat_id: int) -> bool:
         job = self.get(token)

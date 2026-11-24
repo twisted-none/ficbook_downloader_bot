@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from secrets import token_urlsafe
 
 from aiogram.types import Message
 
@@ -22,6 +23,7 @@ class SettingsSession:
     view: str = "menu"
     message_id: int | None = None
     chat_id: int | None = None
+    profiles_enabled: bool = False
 
 
 @dataclass(slots=True)
@@ -33,6 +35,8 @@ class PendingChapterSelection:
     opening_page: str = 'default'
     chat_id: int | None = None
     prompt_message_id: int | None = None
+    token: str = field(default_factory=lambda: token_urlsafe(8))
+    range_start: int | None = None
 
 
 @dataclass(slots=True)

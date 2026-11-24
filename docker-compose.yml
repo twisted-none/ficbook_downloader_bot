@@ -8,7 +8,7 @@ services:
       - .env
     environment:
       BOT_TOKEN: ${BOT_TOKEN:?BOT_TOKEN is required}
-      TEST_BOT_TOKEN: ""
+      TELEGRAM_TEST_MODE: "0"
       AO3_BROWSER_URL: http://ao3-browser:8000
       DATABASE_URL: ${DATABASE_URL}
       METRICS_HOST: ${METRICS_HOST:-0.0.0.0}

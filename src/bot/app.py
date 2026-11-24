@@ -14,9 +14,12 @@ from secrets import token_urlsafe
 from threading import Lock
 from time import monotonic, time
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TEST
 from aiogram.enums import ParseMode
 from aiogram.exceptions import (
     TelegramBadRequest,
@@ -42,9 +45,13 @@ from src.storage.analytics import AnalyticsStore, UserDownloadSettings, _public_
 from src.storage.alert_retries import AlertRetry, AlertRetryStore
 from src.storage.download_jobs import CollectionRetryExpired, DownloadJobs, restoring_job
 from src.bot.alert_redelivery import AlertRedelivery, Redelivery, RETRY_PREFIX, poll_bots, retry_keyboard
-from src.bot.subscriptions import has_subscription, register_subscription_handlers
+from src.bot.subscriptions import has_subscription, register_subscription_handlers, subscription_reminder_loop
 from src.bot.discovery import clear_search, register_discovery_handlers, show_author
 from src.bot.following import FollowDeliveryPaused, clear_follow_input, follow_loop, register_follow_handlers
+from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, shorten_label
+from src.bot.chapter_buttons import PAGE_SIZE as CHAPTER_BUTTON_PAGE, buttons as _chapter_buttons
+from src.bot.reader_profiles import clear_profile_input, offer_profile, register_reader_profiles
+from src.bot.author_watch import author_watch_loop, register_author_watch
 from src.sources.discovery import ficbook_author_url
 from src.bot.alert_relay import PREFIX as CARD_RETRY_PREFIX, relay_card_retry
 from src.bot.types import PendingChapterSelection, PendingSupportMessage, SettingsDraft, SettingsSession
@@ -117,7 +124,7 @@ from src.sources.share_links import (
 from src.sources.collections import CollectionError, FicbookCollection
 from src.sources.registry import (
     SUPPORTED_HOST_MARKERS, is_ficbook_collection_url, is_ficbook_url_missing_work_id,
-    normalize_collection_url, normalize_url,
+    is_supported_story_url, normalize_collection_url, normalize_url,
     site_display_name, site_key,
 )
 from src.monitoring.metrics import run_metrics_server
@@ -523,11 +530,18 @@ async def on_help(message: Message, admin_chat_id: int | None) -> None:
 async def on_settings(message: Message, analytics_store: AnalyticsStore, admin_chat_id: int | None) -> None:
     if not message.from_user:
         return
+    clear_profile_input(message)
     settings = await _get_user_download_settings(analytics_store, message.from_user.id)
     draft = SettingsDraft(settings.formats, settings.chapter_selection_enabled, settings.cover_enabled, settings.opening_page)
-    sent = await message.answer(_settings_menu_text(draft), reply_markup=_settings_menu_keyboard(draft))
+    profiles = False
+    if message.chat.type == 'private':
+        try:
+            profiles = await has_subscription(analytics_store, message.from_user.id)
+        except Exception:
+            logger.warning('Could not load reader profile eligibility', exc_info=True)
+    sent = await message.answer(_settings_menu_text(draft), reply_markup=_settings_menu_keyboard(draft, profiles=profiles))
     _settings_drafts[message.from_user.id] = SettingsSession(
-        saved=draft, draft=draft, message_id=sent.message_id, chat_id=sent.chat.id,
+        saved=draft, draft=draft, message_id=sent.message_id, chat_id=sent.chat.id, profiles_enabled=profiles,
     )
 
 
@@ -575,6 +589,12 @@ async def on_queue_command(
             outage = ' · пауза после ограничения запросов'
         lines.append(f'{site_display_name("https://" + key)}: выполняется {active}, ждёт {waiting}{outage}')
     await message.answer('\n'.join(lines))
+
+
+@router.message(F.chat.type == 'private', or_f(Command('myqueue'), F.text == '📋 Моя очередь'))
+async def on_my_queue(message: Message, download_queues: DownloadQueuePool) -> None:
+    text, markup = _my_queue_page(download_queues, message.from_user.id, message.chat.id, 0)
+    await message.answer(text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 @router.message(Command('stop'))
@@ -651,6 +671,9 @@ async def on_cancel(message: Message, admin_chat_id: int | None) -> None:
         await message.answer("Настройка отслеживания отменена.",
                              reply_markup=_main_keyboard_for_message(message, admin_chat_id))
         cancelled = True
+    if clear_profile_input(message) is not None:
+        await message.answer('Настройка профиля отменена.', reply_markup=_main_keyboard_for_message(message, admin_chat_id))
+        cancelled = True
     if _is_admin(message, admin_chat_id) and message.from_user.id in _broadcast_waiting:
         _broadcast_waiting.discard(message.from_user.id)
         await message.answer("Рассылка отменена.", reply_markup=_main_keyboard_for_message(message, admin_chat_id))
@@ -668,7 +691,7 @@ async def on_cancel(message: Message, admin_chat_id: int | None) -> None:
         _support_waiting.discard(message.from_user.id)
         await message.answer("Сообщение в поддержку отменено.", reply_markup=_main_keyboard_for_message(message, admin_chat_id))
         cancelled = True
-    if _reply_waiting.pop(message.from_user.id, None) is not None:
+    if _is_admin(message, admin_chat_id) and _reply_waiting.pop(message.from_user.id, None) is not None:
         await message.answer("Ответ пользователю отменен.", reply_markup=_main_keyboard_for_message(message, admin_chat_id))
         cancelled = True
     if not cancelled:
@@ -778,7 +801,7 @@ async def on_settings_toggle_chapters(callback: CallbackQuery, analytics_store: 
     if not session or not callback.message:
         return
     session.draft = replace(session.draft, chapter_selection_enabled=not session.draft.chapter_selection_enabled)
-    await callback.message.edit_text(_settings_menu_text(session.draft), reply_markup=_settings_menu_keyboard(session.draft))
+    await callback.message.edit_text(_settings_menu_text(session.draft), reply_markup=_settings_menu_keyboard(session.draft, profiles=session.profiles_enabled))
     await callback.answer("Настройка обновлена")
 
 
@@ -802,7 +825,7 @@ async def on_settings_save(callback: CallbackQuery, analytics_store: AnalyticsSt
             reply_markup=_settings_formats_keyboard(session.draft),
         )
     else:
-        await callback.message.edit_text(_settings_menu_text(session.draft, saved=True), reply_markup=_settings_menu_keyboard(session.draft))
+        await callback.message.edit_text(_settings_menu_text(session.draft, saved=True), reply_markup=_settings_menu_keyboard(session.draft, profiles=session.profiles_enabled))
 
 
 @router.callback_query(F.data == "settings:back")
@@ -815,7 +838,7 @@ async def on_settings_back(callback: CallbackQuery, analytics_store: AnalyticsSt
         await callback.answer()
         return
     session.view = "menu"
-    await callback.message.edit_text(_settings_menu_text(session.draft), reply_markup=_settings_menu_keyboard(session.draft))
+    await callback.message.edit_text(_settings_menu_text(session.draft), reply_markup=_settings_menu_keyboard(session.draft, profiles=session.profiles_enabled))
     await callback.answer()
 
 
@@ -829,7 +852,7 @@ async def on_settings_exit_save(callback: CallbackQuery, analytics_store: Analyt
         await callback.message.edit_text(_settings_save_error_text(session.draft), reply_markup=_settings_unsaved_keyboard())
         return
     session.view = "menu"
-    await callback.message.edit_text(_settings_menu_text(session.draft, saved=True), reply_markup=_settings_menu_keyboard(session.draft))
+    await callback.message.edit_text(_settings_menu_text(session.draft, saved=True), reply_markup=_settings_menu_keyboard(session.draft, profiles=session.profiles_enabled))
 
 
 @router.callback_query(F.data == "settings:exit_discard")
@@ -839,7 +862,7 @@ async def on_settings_exit_discard(callback: CallbackQuery, analytics_store: Ana
         return
     session.draft = session.saved
     session.view = "menu"
-    await callback.message.edit_text(_settings_menu_text(session.draft, discarded=True), reply_markup=_settings_menu_keyboard(session.draft))
+    await callback.message.edit_text(_settings_menu_text(session.draft, discarded=True), reply_markup=_settings_menu_keyboard(session.draft, profiles=session.profiles_enabled))
     await callback.answer()
 
 
@@ -857,7 +880,10 @@ async def on_support_reply_click(callback: CallbackQuery, admin_chat_id: int | N
     )
 
 
-@router.message(lambda message: message.from_user and message.from_user.id in _reply_waiting)
+register_subscription_handlers(router)
+
+
+@router.message(F.chat.type == 'private', lambda message: message.from_user and message.from_user.id in _reply_waiting)
 async def on_admin_reply(message: Message, admin_chat_id: int | None) -> None:
     if not _is_admin(message, admin_chat_id):
         return
@@ -947,7 +973,7 @@ async def on_support_decision(
         )
 
 
-@router.message(lambda message: message.from_user and message.from_user.id in _broadcast_waiting)
+@router.message(F.chat.type == 'private', lambda message: message.from_user and message.from_user.id in _broadcast_waiting)
 async def on_broadcast_text(message: Message, admin_chat_id: int | None, user_store: UserStore) -> None:
     if not _is_admin(message, admin_chat_id):
         return
@@ -970,9 +996,10 @@ async def on_broadcast_text(message: Message, admin_chat_id: int | None, user_st
 
 
 register_follow_handlers(router)
+register_reader_profiles(router, on_settings)
 
 
-@router.message(lambda message: message.from_user and (
+@router.message(F.text, ~F.text.startswith('/'), lambda message: message.from_user and (
     message.from_user.id in _chapter_waiting
     or (message.from_user.id, message.chat.id) in _chapter_preparing
 ))
@@ -1008,6 +1035,12 @@ async def on_chapter_selection_text(
         return
     chapter_numbers = set(parsed_chapters) if parsed_chapters is not None else None
     _chapter_waiting.pop(message.from_user.id, None)
+    await _submit_chapter_selection(message, pending, chapter_numbers, ficbook_client, admin_chat_id, alert_bot,
+                                    analytics_store, download_queues, premium_queue_user_ids)
+
+
+async def _submit_chapter_selection(message, pending, chapter_numbers, ficbook_client, admin_chat_id, alert_bot,
+                                    analytics_store, download_queues, premium_queue_user_ids):
     await message.answer(
         "Главы выбраны.",
         reply_markup=_main_keyboard_for_message(message, admin_chat_id),
@@ -1027,6 +1060,68 @@ async def on_chapter_selection_text(
         chapter_numbers=chapter_numbers,
         known_title=pending.preview.title,
     )
+
+
+@router.callback_query(F.data.startswith('chapters:'))
+async def on_chapter_button(callback, ficbook_client, admin_chat_id, alert_bot, analytics_store,
+                            download_queues, premium_queue_user_ids):
+    parts = callback.data.split(':')
+    pending = _chapter_waiting.get(callback.from_user.id)
+    if (len(parts) != 4 or pending is None or parts[1] != pending.token
+            or not isinstance(callback.message, Message) or callback.message.chat.id != pending.chat_id
+            or callback.message.message_id != pending.prompt_message_id or not re.fullmatch(r'[0-9]{1,6}', parts[3])):
+        await callback.answer('Этот выбор глав устарел.', show_alert=True)
+        return
+    action, number = parts[2], int(parts[3])
+    chapters = pending.preview.chapters
+    if action in {'begin', 'home', 'page', 'start'}:
+        if action in {'begin', 'home'}:
+            pending.range_start = None
+        if action == 'home':
+            await callback.answer()
+            await _edit_chapter_options(callback.message, _chapter_selection_prompt(pending.preview), _chapter_buttons(pending))
+            return
+        page = number if action == 'page' else 0
+        if action == 'start':
+            if number >= len(chapters) or pending.range_start is not None:
+                await callback.answer('Выбери диапазон заново.')
+                return
+            pending.range_start = number
+            page = number // CHAPTER_BUTTON_PAGE
+        if page * CHAPTER_BUTTON_PAGE >= len(chapters) or page < (pending.range_start or 0) // CHAPTER_BUTTON_PAGE:
+            await callback.answer('Страница недоступна.')
+            return
+        title = ('Выбери первую главу диапазона.' if pending.range_start is None else
+                 f'Первая глава — {chapters[pending.range_start].index}. Выбери последнюю главу диапазона.')
+        await callback.answer()
+        await _edit_chapter_options(callback.message, title, _chapter_buttons(pending, page=page))
+        return
+    if action == 'all':
+        selected = None
+    elif action == 'last':
+        selected = {chapters[-1].index}
+    elif action == 'end' and pending.range_start is not None and pending.range_start <= number < len(chapters):
+        selected = {chapter.index for chapter in chapters[pending.range_start:number + 1]}
+    else:
+        await callback.answer('Выбери диапазон заново.')
+        return
+    _chapter_waiting.pop(callback.from_user.id, None)
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except (TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError):
+        pass
+    message = callback.message.model_copy(update={'from_user': callback.from_user}).as_(callback.bot)
+    await _submit_chapter_selection(message, pending, selected, ficbook_client, admin_chat_id, alert_bot,
+                                    analytics_store, download_queues, premium_queue_user_ids)
+
+
+async def _edit_chapter_options(message, text, markup):
+    try:
+        await message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as error:
+        if 'message is not modified' not in error.message.lower():
+            raise
 
 
 @router.message(F.text.regexp(URL_RE.pattern))
@@ -1070,6 +1165,19 @@ async def on_link(
         if message.from_user
         else UserDownloadSettings()
     )
+
+    async def launch(source, chosen, status):
+        await _download_link_with_settings(source, ficbook_client, admin_chat_id, alert_bot, analytics_store,
+                                           download_queues, premium_queue_user_ids, url, chosen, status)
+
+    if (is_ficbook_collection_url(url) or is_supported_story_url(url)) and await offer_profile(
+            message, url, settings, analytics_store, download_queues, initial_status, launch):
+        return
+    await launch(message, settings, initial_status)
+
+
+async def _download_link_with_settings(message, ficbook_client, admin_chat_id, alert_bot, analytics_store,
+                                       download_queues, premium_queue_user_ids, url, settings, initial_status):
     formats = settings.formats
     cover_enabled = settings.cover_enabled
     opening_page = settings.opening_page
@@ -1113,9 +1221,6 @@ async def on_link(
     )
 
 
-register_subscription_handlers(router)
-
-
 async def _download_found_work(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work):
     settings = await _get_user_download_settings(analytics, message.from_user.id)
     await _process_download(message, client, admin_id, alert_bot, analytics, queues, work.url, settings.formats,
@@ -1133,6 +1238,7 @@ async def _download_author_batch(message, client, admin_id, alert_bot, analytics
 
 
 register_discovery_handlers(router, _download_found_work, _download_author_batch)
+register_author_watch(router, _download_found_work)
 
 
 @router.message(F.text)
@@ -1277,16 +1383,16 @@ async def _prepare_chapter_prompt(
         await _replace_status_with_error(message, status, admin_chat_id, "Не удалось получить список глав.")
         return
     await _delete_chapter_status(status)
+    pending = PendingChapterSelection(preview.source_url, formats, cover_enabled, preview, opening_page, message.chat.id)
     try:
         prompt = await _answer_status_with_retry(
-            message, _chapter_selection_prompt(preview), reply_markup=_cancel_keyboard(),
+            message, _chapter_selection_prompt(preview), reply_markup=_chapter_buttons(pending),
         )
     except (FicbookError, TelegramDeliveryError, TelegramForbiddenError, TelegramBadRequest):
         logger.warning('Telegram chapter selection prompt could not be sent')
         return
-    _chapter_waiting[message.from_user.id] = PendingChapterSelection(
-        preview.source_url, formats, cover_enabled, preview, opening_page, message.chat.id,
-        getattr(prompt, 'message_id', None))
+    pending.prompt_message_id = getattr(prompt, 'message_id', None)
+    _chapter_waiting[message.from_user.id] = pending
 
 
 def _job_markup() -> dict[str, Any]:
@@ -1446,26 +1552,99 @@ async def on_cancel_download(callback: CallbackQuery, download_queues: DownloadQ
         await callback.answer('Сообщение недоступно.', show_alert=True)
         return
     token = (callback.data or '').removeprefix('download:cancel:')
+    result = _cancel_owned_job(download_queues, token, callback.from_user.id, callback.message.chat.id)
+    if result is None:
+        await callback.answer('Задача уже завершена или недоступна.', show_alert=True)
+        return
+    await callback.answer(result)
+
+
+def _cancel_owned_job(download_queues, token, user_id, chat_id):
     saved = download_queues.saved_jobs if download_queues is not None else None
     job = _jobs.get(token)
     if saved is not None:
-        if (job is not None and job.saved is not None and job.user_id == callback.from_user.id
-                and job.chat_id == callback.message.chat.id and job.cancel_allowed
+        if (job is not None and job.saved is not None and job.user_id == user_id
+                and job.chat_id == chat_id and job.cancel_allowed
                 and job.task is not None and not job.task.done()):
             saved.finish(job.saved)
         elif job is None:
             for entry in saved.entries.values():
                 sender = entry.payload['message'].get('from_user') or {}
                 chat = entry.payload['message']['chat']
-                if (entry.payload['token'] == token and chat['id'] == callback.message.chat.id
-                        and sender.get('id', chat['id']) == callback.from_user.id):
+                if entry.payload['token'] == token and chat['id'] == chat_id and sender.get('id', chat_id) == user_id:
                     saved.finish(entry)
-                    await callback.answer('Загрузка отменена.')
-                    return
-    if not _jobs.cancel(token, callback.from_user.id, callback.message.chat.id):
-        await callback.answer('Задача уже завершена или недоступна.', show_alert=True)
+                    return 'Загрузка отменена.'
+    if _jobs.cancel(token, user_id, chat_id):
+        return 'Отмена запрошена. Текущий запрос может завершиться по таймауту.'
+    return None
+
+
+def _my_queue_page(queues, user_id, chat_id, page):
+    saved = queues.saved_jobs
+    entries = {}
+    if saved is not None:
+        for entry in saved.entries.values():
+            payload = entry.payload
+            sender = payload['message'].get('from_user') or {}
+            if payload['message']['chat']['id'] == chat_id and sender.get('id', chat_id) == user_id:
+                entries[payload['token']] = (payload['url'], payload['kind'], entry)
+    for job in _jobs.for_chat(user_id, chat_id):
+        entries.setdefault(job.token, (job.key[2], job.kind, job.saved))
+    chunk = 6
+    page = min(page, max(0, (len(entries) - 1) // chunk))
+    start = page * chunk
+    lines = [f'<b>Моя очередь</b> · {len(entries)}']
+    rows = []
+    for number, (token, (url, kind, entry)) in enumerate(list(entries.items())[start:start + chunk], start + 1):
+        job = _jobs.get(token)
+        key = site_key(url)
+        deferred = saved is not None and entry is not None and (
+            entry.id in saved.deferred or saved.paused and entry.id > saved.cutoff)
+        if deferred:
+            state = 'Пауза бота'
+        elif queues.is_site_unavailable(key):
+            state = 'Ждёт восстановления площадки'
+        elif key == 'archiveofourown.org' and queues.ao3_retry_at > monotonic():
+            state = 'Ждёт снятия ограничения AO3'
+        elif job is not None and job.waiting_for_site:
+            state = 'Ждёт ответа площадки'
+        elif job is not None and job.started:
+            state = 'Выполняется'
+        else:
+            state = 'В очереди'
+        label = {'collection': 'Сборник', 'preview': 'Список глав'}.get(kind, 'Работа')
+        identifier = urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1]
+        title = (job.title if job else '') or f'{label} · {site_display_name(url)} · {identifier}'
+        lines.append(f'{number}. <a href="{escape(url, quote=True)}">{escape(shorten_label(title, 95))}</a> — {state}.')
+        if job is None or job.cancel_allowed:
+            rows.append([InlineKeyboardButton(text=f'Отменить №{number}', callback_data=f'myqueue:{page}:{token}')])
+    if not entries:
+        lines.append('Сейчас загрузок нет.')
+    nav = [InlineKeyboardButton(text='Обновить', callback_data=f'myqueue:{page}')]
+    if page:
+        nav.insert(0, InlineKeyboardButton(text=PREVIOUS_PAGE, callback_data=f'myqueue:{page - 1}'))
+    if start + chunk < len(entries):
+        nav.append(InlineKeyboardButton(text=NEXT_PAGE, callback_data=f'myqueue:{page + 1}'))
+    rows.append(nav)
+    return '\n'.join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith('myqueue:'), F.message.chat.type == 'private')
+async def on_my_queue_action(callback, download_queues):
+    _, page, *tokens = callback.data.split(':')
+    if (not isinstance(callback.message, Message) or callback.from_user.id != callback.message.chat.id
+            or len(tokens) > 1 or not re.fullmatch(r'[0-9]{1,6}', page)):
+        await callback.answer('Недоступно.', show_alert=True)
         return
-    await callback.answer('Отмена запрошена. Текущий запрос может завершиться по таймауту.')
+    user_id = callback.from_user.id
+    text = (_cancel_owned_job(download_queues, tokens[0], user_id, user_id) or 'Загрузка уже завершена.') if tokens else None
+    await callback.answer(text)
+    page_text, markup = _my_queue_page(download_queues, user_id, user_id, int(page))
+    try:
+        await callback.message.edit_text(page_text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+    except TelegramBadRequest as error:
+        if 'message is not modified' not in error.message.lower():
+            raise
 
 
 def _collection_retry(callback, download_queues, token):
@@ -1492,9 +1671,9 @@ def _collection_retry_page(summary, urls, token, page=0):
     rows = [[InlineKeyboardButton(text='Повторить пропущенные', callback_data=f'collection:retry:{token}')]]
     arrows = []
     if page:
-        arrows.append(InlineKeyboardButton(text='←', callback_data=f'collection:failed:{token}:{page - 1}'))
+        arrows.append(InlineKeyboardButton(text=PREVIOUS_PAGE, callback_data=f'collection:failed:{token}:{page - 1}'))
     if start + 8 < len(urls):
-        arrows.append(InlineKeyboardButton(text='→', callback_data=f'collection:failed:{token}:{page + 1}'))
+        arrows.append(InlineKeyboardButton(text=NEXT_PAGE, callback_data=f'collection:failed:{token}:{page + 1}'))
     if arrows:
         rows.append(arrows)
     return summary + '\n\nНе скачались\n' + '\n'.join(links), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1771,6 +1950,8 @@ async def _process_download_impl(
     progress = ProgressMessage(status, min_interval=5.0)
     progress_state = DownloadProgressState(source_url=url)
     progress_state.set_title(known_title)
+    if job is not None:
+        job.title = known_title
     download_id = None
     delivered = False
 
@@ -1863,6 +2044,8 @@ async def _process_download_impl(
 
                     def observe_title(title: str) -> None:
                         progress_state.set_title(title)
+                        if job is not None:
+                            job.title = title
                         active_progress.from_thread(progress_state.status(formats), force=True)
 
                     reporter = ProgressReporter(observe_progress, observe_title)
@@ -2379,7 +2562,8 @@ async def run_bot(settings: Settings) -> None:
         values = store._values if isinstance(store, ExpiringSet) else store
         values.ttl_seconds = limits.session_ttl_seconds
         values.max_entries = limits.max_sessions
-    bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    session = AiohttpSession(api=TEST) if getattr(settings, 'telegram_test_mode', False) else None
+    bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML), session=session)
     alert_bot = (
         Bot(settings.alert_bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
         if settings.alert_bot_token
@@ -2526,6 +2710,8 @@ async def run_bot(settings: Settings) -> None:
     dispatcher['enqueue_follow'] = enqueue_follow
     following_task = asyncio.create_task(
         follow_loop(saved, queues, client, analytics_store, enqueue_follow, restore_downloads))
+    reminder_task = asyncio.create_task(subscription_reminder_loop(bot, analytics_store.subscriptions))
+    author_task = asyncio.create_task(author_watch_loop(bot, saved, queues, analytics_store))
     try:
         await _set_bot_commands(bot, settings.admin_chat_id)
         restore_downloads()
@@ -2534,7 +2720,9 @@ async def run_bot(settings: Settings) -> None:
     finally:
         following_task.cancel()
         sessions_task.cancel()
-        await asyncio.gather(following_task, sessions_task, return_exceptions=True)
+        reminder_task.cancel()
+        author_task.cancel()
+        await asyncio.gather(following_task, sessions_task, reminder_task, author_task, return_exceptions=True)
         tasks = tuple(restore_tasks.values())
         for task in tasks:
             task.cancel()
@@ -2552,7 +2740,7 @@ async def run_bot(settings: Settings) -> None:
 
 
 def _is_admin(message: Message, admin_chat_id: int | None) -> bool:
-    return bool(admin_chat_id and message.from_user and message.from_user.id == admin_chat_id)
+    return bool(admin_chat_id and message.from_user and message.from_user.id == message.chat.id == admin_chat_id)
 
 
 async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
@@ -2564,6 +2752,8 @@ async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
         BotCommand(command="donate", description="Поддержать автора"),
         BotCommand(command="paysupport", description="Помощь с оплатой"),
         BotCommand(command="following", description="Отслеживаемые работы"),
+        BotCommand(command="authors", description="Отслеживаемые авторы Ficbook"),
+        BotCommand(command="myqueue", description="Мои загрузки в очереди"),
         BotCommand(command="cancel", description="Отменить текущее действие"),
     ]
     await bot.set_my_commands(commands)
@@ -2580,6 +2770,8 @@ async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
                     BotCommand(command="substats", description="Статистика подписок"),
                     BotCommand(command="grant", description="Выдать доступ пользователю"),
                     BotCommand(command="revoke", description="Отозвать ручной доступ"),
+                    BotCommand(command="starcheck", description="Сверить платежи Stars"),
+                    BotCommand(command="starrefund", description="Запросить возврат Stars"),
                 ],
                 scope=BotCommandScopeChat(chat_id=admin_chat_id),
             )
@@ -2588,7 +2780,7 @@ async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
 
 
 def _is_admin_callback(callback: CallbackQuery, admin_chat_id: int | None) -> bool:
-    return bool(admin_chat_id and callback.from_user and callback.from_user.id == admin_chat_id)
+    return bool(admin_chat_id and callback.message and callback.from_user.id == callback.message.chat.id == admin_chat_id)
 
 
 def _is_priority_download_user(message: Message, premium_queue_user_ids: frozenset[int]) -> bool:
@@ -2658,13 +2850,13 @@ async def _save_settings_session(user_id: int, session: SettingsSession, analyti
 
 def _chapter_selection_prompt(preview: StoryPreview) -> str:
     lines = [
-        f"<b>{escape(preview.title)}</b>",
+        f"<b>{escape(shorten_label(preview.title, 160))}</b>",
         f"Всего глав в работе: {len(preview.chapters)}.",
         _chapter_selection_input_text(),
         "",
     ]
-    visible = preview.chapters[:40]
-    lines.extend(f"{chapter.index}. {escape(chapter.title)}" for chapter in visible)
+    visible = preview.chapters[:12]
+    lines.extend(f"{chapter.index}. {escape(shorten_label(chapter.title, 100))}" for chapter in visible)
     if len(preview.chapters) > len(visible):
         lines.append(f"...и еще {len(preview.chapters) - len(visible)} глав.")
     return "\n".join(lines)
