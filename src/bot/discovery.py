@@ -10,7 +10,7 @@ from src.bot.ficbook_search import clear_form, register_ficbook_search, start_fo
 from src.bot.sessions import ExpiringDict
 from src.bot.subscriptions import SEARCH_BUTTON, has_subscription
 from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, lookup_result, lookup_status, shorten_label
-from src.bot.author_watch import subscribe_author
+from src.bot.author_watch import WATCH_AUTHOR_BUTTON, subscribe_author
 from src.core.download_queue import BATCH_LIMIT, QueueFullError
 from src.core.limits import ResourceLimitError, run_worker
 from src.sources.catalog_filters import CATALOG_GROUPS
@@ -67,7 +67,7 @@ def _page(view, token, page, premium):
     if view.author and premium:
         rows.append([InlineKeyboardButton(text='🔎 Поиск по работам автора', callback_data=f'works:{token}:find:0')])
         if view.chat_id == view.user_id:
-            rows.append([InlineKeyboardButton(text='🔔 Следить за автором', callback_data=f'works:{token}:watch:0')])
+            rows.append([InlineKeyboardButton(text=WATCH_AUTHOR_BUTTON, callback_data=f'works:{token}:watch:0')])
     return '\n'.join(lines), _markup(rows) if rows else None
 
 

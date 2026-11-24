@@ -17,6 +17,7 @@ from src.bot.subscriptions import (
     DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, SUBSCRIPTION_ADMIN_BUTTON, search_keyboard_users,
 )
 from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
+from src.bot.author_watch import WATCH_AUTHOR_BUTTON, WATCHED_AUTHORS_BUTTON
 from src.bot.presentation import format_choice, shorten_label
 from src.exporters.formats import ALLOWED_FORMATS
 
@@ -52,12 +53,14 @@ def main_keyboard(*, is_admin: bool = False, has_search: bool = False, show_queu
     if has_search:
         keyboard.insert(0, [KeyboardButton(text=SEARCH_BUTTON)])
         keyboard.insert(1, [KeyboardButton(text=FOLLOW_BUTTON), KeyboardButton(text=FOLLOWING_BUTTON)])
+        if show_queue:
+            keyboard.insert(2, [KeyboardButton(text=WATCH_AUTHOR_BUTTON), KeyboardButton(text=WATCHED_AUTHORS_BUTTON)])
+    if show_queue:
+        keyboard.append([KeyboardButton(text='📋 Моя очередь')])
     if is_admin:
         keyboard.append([KeyboardButton(text="/broadcast"), KeyboardButton(text="/queue")])
         keyboard.append([KeyboardButton(text="/stop"), KeyboardButton(text="/resume")])
         keyboard.append([KeyboardButton(text=SUBSCRIPTION_ADMIN_BUTTON), KeyboardButton(text="/substats")])
-    if show_queue:
-        keyboard.append([KeyboardButton(text='📋 Моя очередь')])
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 

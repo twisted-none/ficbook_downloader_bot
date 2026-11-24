@@ -7,6 +7,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import Update
 
 from src.bot import app
+from src.bot.author_watch import WATCH_AUTHOR_BUTTON, WATCHED_AUTHORS_BUTTON
 from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
 from src.bot.subscriptions import DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, SUBSCRIPTION_ADMIN_BUTTON
 from src.bot.types import SettingsDraft, SettingsSession
@@ -28,9 +29,10 @@ class SessionHandlerTests(unittest.IsolatedAsyncioTestCase):
             ('/subscribe', SUBSCRIBE_BUTTON): 'subscribe',
             ('/donate', DONATE_BUTTON): 'donate',
             ('/search', SEARCH_BUTTON): 'start_search',
-            ('/follow', FOLLOW_BUTTON): 'start',
-            ('/following', FOLLOWING_BUTTON): 'following',
-            ('/authors',): 'authors',
+            ('/follow', FOLLOW_BUTTON, '🔔 Follow Story'): 'start',
+            ('/following', FOLLOWING_BUTTON, '📚 Following'): 'following',
+            ('/followauthor', WATCH_AUTHOR_BUTTON): 'begin_author_watch',
+            ('/authors', WATCHED_AUTHORS_BUTTON): 'authors',
             ('/myqueue', '📋 Моя очередь'): 'on_my_queue',
             ('/subhelp', SUBSCRIPTION_ADMIN_BUTTON): 'subscription_help',
             ('/substats',): 'subscription_stats',

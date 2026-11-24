@@ -27,8 +27,8 @@ from src.sources.registry import is_supported_story_url, normalize_url, site_key
 from src.sources.share_links import extract_download_url
 
 
-FOLLOW_BUTTON = '🔔 Follow Story'
-FOLLOWING_BUTTON = '📚 Following'
+FOLLOW_BUTTON = '🔔 Отслеживать работу'
+FOLLOWING_BUTTON = '📚 Отслеживаемые работы'
 MODES = {'separate': 'Каждую новую главу отдельно', 'batch': 'Все новые главы одним файлом',
          'complete': 'Полную работу после завершения'}
 MOSCOW = timezone(timedelta(hours=3))
@@ -157,7 +157,8 @@ def _list_page(library, user_id, page, *, subscribed=True):
         rows.append(arrows)
     if subscribed:
         rows.append([_option(FOLLOW_BUTTON, 'new')])
-    text = '<b>Following</b>\nВыбери работу.' if follows else '<b>Following</b>\nТы пока не отслеживаешь работы.'
+    text = '<b>Отслеживаемые работы</b>\nВыбери работу.' if follows else (
+        '<b>Отслеживаемые работы</b>\nТы пока не отслеживаешь работы.')
     if not subscribed:
         text += '\n\nПроверки приостановлены до продления подписки. Подробнее в /subscribe.'
     text += '\nАвторы Ficbook — /authors.'
@@ -175,7 +176,7 @@ def _detail(row):
         [_option('Настроить форматы и режим', 'edit', row['id'])],
         [_option('Возобновить' if row['paused'] else 'Пауза', 'pause', row['id']),
          _option('Убрать', 'remove', row['id'])],
-        [_option('← Following', 'list', 0)],
+        [_option('← Отслеживаемые работы', 'list', 0)],
     ])
 
 
@@ -192,16 +193,16 @@ def register_follow_handlers(router):
 
     async def begin(message, user_id, analytics_store):
         if not await has_subscription(analytics_store, user_id):
-            await message.answer('Follow Story доступно по подписке. Подробнее в /subscribe.')
+            await message.answer('Отслеживание работ доступно по подписке. Подробнее в /subscribe.')
             return
         _drafts[user_id] = Draft(token_urlsafe(7), 'url')
         await message.answer('Пришли ссылку на произведение, за которым хочешь следить. /cancel — отменить.')
 
-    @router.message(private, or_f(Command('follow'), F.text == FOLLOW_BUTTON))
+    @router.message(private, or_f(Command('follow'), F.text.in_({FOLLOW_BUTTON, '🔔 Follow Story'})))
     async def start(message, analytics_store):
         await begin(message, message.from_user.id, analytics_store)
 
-    @router.message(private, or_f(Command('following'), F.text == FOLLOWING_BUTTON))
+    @router.message(private, or_f(Command('following'), F.text.in_({FOLLOWING_BUTTON, '📚 Following'})))
     async def following(message, download_queues, analytics_store):
         user_id = message.from_user.id
         text, markup = _list_page(download_queues.saved_jobs.library, user_id, 0,
@@ -219,7 +220,7 @@ def register_follow_handlers(router):
         try:
             if not await has_subscription(analytics_store, user_id):
                 clear_follow_input(message)
-                await message.answer('Follow Story доступно по подписке.')
+                await message.answer('Отслеживание работ доступно по подписке.')
                 return
             url = extract_download_url(message.text)
             if not url or not is_supported_story_url(url):
@@ -348,8 +349,8 @@ async def _draft_action(value, user_id, analytics, library, enqueue, callback):
             row = library.follow(follow_id, user_id)
             enqueued = enqueue(row, None, draft.current, action == 'complete' and draft.status.casefold() in _COMPLETE)
             if not enqueued:
-                return ('Работа добавлена в Following. Бот попробует поставить начальную загрузку в очередь при следующей проверке.',
-                        _markup([[_option('Following', 'list', 0)]]))
+                return ('Работа добавлена в список отслеживаемых. Бот попробует поставить начальную загрузку в очередь при следующей проверке.',
+                        _markup([[_option(FOLLOWING_BUTTON, 'list', 0)]]))
         row = library.follow(follow_id, user_id) if follow_id is not None else None
         return _detail(row) if row else _list_page(library, user_id, 0)
     return _wizard(draft)

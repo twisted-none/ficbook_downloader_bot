@@ -7,11 +7,12 @@ import re
 
 from aiogram import F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command
+from aiogram.filters import Command, or_f
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
-from src.bot.following import MOSCOW, next_follow_check
+from src.bot.following import MOSCOW, clear_follow_input, next_follow_check
 from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, shorten_label
+from src.bot.reader_profiles import clear_profile_input
 from src.bot.subscriptions import has_subscription
 from src.bot.telegram_delivery import TelegramDeliveryError, telegram_delivery
 from src.core.download_queue import QueueFullError
@@ -21,6 +22,8 @@ from src.sources.discovery import DiscoveryError, WorkResult, load_author
 
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 8
+WATCH_AUTHOR_BUTTON = '🔔 Отслеживать автора'
+WATCHED_AUTHORS_BUTTON = '📚 Отслеживаемые авторы'
 
 
 def subscribe_author(library, user_id, catalog):
@@ -60,7 +63,16 @@ def _page(library, user_id, page, subscribed):
 def register_author_watch(router, download):
     private = F.chat.type == 'private'
 
-    @router.message(private, Command('authors'))
+    @router.message(private, or_f(Command('followauthor'), F.text == WATCH_AUTHOR_BUTTON))
+    async def begin_author_watch(message, analytics_store):
+        if not await has_subscription(analytics_store, message.from_user.id):
+            await message.answer('Отслеживание авторов доступно по подписке. Подробнее в /subscribe.')
+            return
+        clear_follow_input(message)
+        clear_profile_input(message)
+        await message.answer('Пришли ссылку на профиль автора Ficbook. В списке работ нажми «Отслеживать автора».')
+
+    @router.message(private, or_f(Command('authors'), F.text == WATCHED_AUTHORS_BUTTON))
     async def authors(message, analytics_store, download_queues):
         user_id = message.from_user.id
         text, markup = _page(download_queues.saved_jobs.library, user_id, 0,

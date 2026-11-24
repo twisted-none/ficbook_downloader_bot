@@ -52,6 +52,7 @@ from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, shorten_label
 from src.bot.chapter_buttons import PAGE_SIZE as CHAPTER_BUTTON_PAGE, buttons as _chapter_buttons
 from src.bot.reader_profiles import clear_profile_input, offer_profile, register_reader_profiles
 from src.bot.author_watch import author_watch_loop, register_author_watch
+from src.bot.keyboard_refresh import KeyboardRefresh
 from src.sources.discovery import ficbook_author_url
 from src.bot.alert_relay import PREFIX as CARD_RETRY_PREFIX, relay_card_retry
 from src.bot.types import PendingChapterSelection, PendingSupportMessage, SettingsDraft, SettingsSession
@@ -646,11 +647,14 @@ async def on_stop_queue(message: Message, admin_chat_id: int | None, download_qu
 
 @router.message(Command('resume'))
 async def on_resume_queue(message: Message, admin_chat_id: int | None, download_queues: DownloadQueuePool,
-                          restore_downloads: Callable[[], None] | None = None) -> None:
+                          restore_downloads: Callable[[], None] | None = None,
+                          keyboard_refresh: KeyboardRefresh | None = None) -> None:
     if not _is_admin(message, admin_chat_id):
         await message.answer('Команда доступна только администратору.')
         return
     saved = download_queues.saved_jobs
+    if saved is not None and keyboard_refresh is not None:
+        keyboard_refresh.reset()
     if saved is None or not saved.paused:
         await message.answer('Очередь уже работает.' if saved else 'Сохранение очереди недоступно.')
         return
@@ -995,6 +999,14 @@ async def on_broadcast_text(message: Message, admin_chat_id: int | None, user_st
     )
 
 
+async def _download_found_work(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work):
+    settings = await _get_user_download_settings(analytics, message.from_user.id)
+    await _process_download(message, client, admin_id, alert_bot, analytics, queues, work.url, settings.formats,
+                            priority_ids, cover_enabled=settings.cover_enabled, opening_page=settings.opening_page,
+                            known_title=work.title)
+
+
+register_author_watch(router, _download_found_work)
 register_follow_handlers(router)
 register_reader_profiles(router, on_settings)
 
@@ -1002,7 +1014,7 @@ register_reader_profiles(router, on_settings)
 @router.message(F.text, ~F.text.startswith('/'), lambda message: message.from_user and (
     message.from_user.id in _chapter_waiting
     or (message.from_user.id, message.chat.id) in _chapter_preparing
-))
+) and not ficbook_author_url(extract_download_url(message.text) or ''))
 async def on_chapter_selection_text(
     message: Message,
     ficbook_client: FicbookClient,
@@ -1221,13 +1233,6 @@ async def _download_link_with_settings(message, ficbook_client, admin_chat_id, a
     )
 
 
-async def _download_found_work(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work):
-    settings = await _get_user_download_settings(analytics, message.from_user.id)
-    await _process_download(message, client, admin_id, alert_bot, analytics, queues, work.url, settings.formats,
-                            priority_ids, cover_enabled=settings.cover_enabled, opening_page=settings.opening_page,
-                            known_title=work.title)
-
-
 async def _download_author_batch(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work_list):
     settings = await _get_user_download_settings(analytics, message.from_user.id)
     batch = FicbookCollection(work_list.title, work_list.url,
@@ -1238,7 +1243,6 @@ async def _download_author_batch(message, client, admin_id, alert_bot, analytics
 
 
 register_discovery_handlers(router, _download_found_work, _download_author_batch)
-register_author_watch(router, _download_found_work)
 
 
 @router.message(F.text)
@@ -2562,7 +2566,7 @@ async def run_bot(settings: Settings) -> None:
         values = store._values if isinstance(store, ExpiringSet) else store
         values.ttl_seconds = limits.session_ttl_seconds
         values.max_entries = limits.max_sessions
-    session = AiohttpSession(api=TEST) if getattr(settings, 'telegram_test_mode', False) else None
+    session = AiohttpSession(api=TEST) if getattr(settings, 'telegram_test_mode', False) else AiohttpSession()
     bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML), session=session)
     alert_bot = (
         Bot(settings.alert_bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -2572,6 +2576,8 @@ async def run_bot(settings: Settings) -> None:
     analytics_store = await asyncio.to_thread(
         AnalyticsStore, settings.database_url, history_retention_days=settings.history_retention_days
     )
+    keyboard_refresh = KeyboardRefresh(analytics_store, settings.admin_chat_id)
+    session.middleware.register(keyboard_refresh)
     ficbook_accounts = _ficbook_accounts(settings)
     _account_pair(settings.litnet_login, settings.litnet_password, "LITNET_LOGIN")
     _account_pair(settings.ranobelib_login, settings.ranobelib_password, "RANOBELIB_LOGIN")
@@ -2685,6 +2691,9 @@ async def run_bot(settings: Settings) -> None:
                 restore_tasks[entry.id] = asyncio.create_task(restore(entry))
 
     dispatcher['restore_downloads'] = restore_downloads
+    dispatcher['keyboard_refresh'] = keyboard_refresh
+    dispatcher.message.outer_middleware(keyboard_refresh.incoming)
+    dispatcher.callback_query.outer_middleware(keyboard_refresh.incoming)
     redelivery.schedule = restore_downloads
 
     def enqueue_follow(row, indexes, identities, completed):
@@ -2753,6 +2762,7 @@ async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
         BotCommand(command="paysupport", description="Помощь с оплатой"),
         BotCommand(command="following", description="Отслеживаемые работы"),
         BotCommand(command="authors", description="Отслеживаемые авторы Ficbook"),
+        BotCommand(command="followauthor", description="Отслеживать автора Ficbook"),
         BotCommand(command="myqueue", description="Мои загрузки в очереди"),
         BotCommand(command="cancel", description="Отменить текущее действие"),
     ]

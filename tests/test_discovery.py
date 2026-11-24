@@ -217,7 +217,7 @@ class DiscoveryTests(unittest.TestCase):
         _, keyboard = _page(view, 'token', 1, True)
         self.assertEqual([button.text for button in keyboard.inline_keyboard[-3]], ['← Назад', 'Вперёд →'])
         self.assertIn('Поиск по работам автора', keyboard.inline_keyboard[-2][0].text)
-        self.assertIn('Следить за автором', keyboard.inline_keyboard[-1][0].text)
+        self.assertIn('Отслеживать автора', keyboard.inline_keyboard[-1][0].text)
 
     def test_ficbook_sends_native_filters_and_preserves_them_on_bare_page_links(self):
         primary = Option('688', 'Гарри Поттер')

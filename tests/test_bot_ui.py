@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from src.bot.subscriptions import SUBSCRIPTION_ADMIN_BUTTON
+from src.bot.author_watch import WATCH_AUTHOR_BUTTON, WATCHED_AUTHORS_BUTTON
 from src.bot.presentation import shorten_label
 from src.core.text import is_printable_text
 from src.bot.ui import (
@@ -37,6 +38,13 @@ class BotUiTests(unittest.TestCase):
         group_buttons = {button.text for row in group_keyboard.keyboard for button in row}
         self.assertNotIn(SUBSCRIPTION_ADMIN_BUTTON, group_buttons)
         self.assertNotIn('/substats', group_buttons)
+
+    def test_premium_admin_buttons_follow_the_entire_subscriber_keyboard(self):
+        subscriber_rows = main_keyboard(has_search=True).keyboard
+        admin_rows = main_keyboard(is_admin=True, has_search=True).keyboard
+        self.assertEqual(admin_rows[:len(subscriber_rows)], subscriber_rows)
+        self.assertIn([WATCH_AUTHOR_BUTTON, WATCHED_AUTHORS_BUTTON],
+                      [[button.text for button in row] for row in subscriber_rows])
 
     def test_welcome_mentions_ao3_and_free_litnet_books(self) -> None:
         self.assertIn("Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet", WELCOME_TEXT)
