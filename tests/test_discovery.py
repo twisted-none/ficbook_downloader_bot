@@ -169,6 +169,7 @@ class DiscoveryTests(unittest.TestCase):
     def test_profile_loads_other_pages_and_ignores_foreign_work_links(self):
         def read(opener, url, allowed):
             self.assertTrue(allowed(url))
+            self.assertFalse(allowed('http://ficbook.net/authors/83326'))
             html = ('<main><h1>Автор &amp; имя</h1>'
                     '<h3><a class="fanfic-inline-title" href="/readfic/101">Первая</a></h3>'
                     '<a class="fanfic-inline-title" href="https://example.org/readfic/77">Другая</a>'
@@ -176,12 +177,21 @@ class DiscoveryTests(unittest.TestCase):
                     '<main><a class="fanfic-inline-title" href="/readfic/102">Вторая</a></main>')
             return BeautifulSoup(html, 'lxml'), url
 
-        self.assertEqual(extract_download_url(f'Профиль {AUTHOR}'), AUTHOR)
-        with patch('src.sources.discovery._read', side_effect=read):
-            works = load_author(AUTHOR)
-        self.assertEqual(works.title, 'Автор & имя')
-        self.assertEqual([work.title for work in works.works], ['Первая', 'Вторая'])
-        self.assertTrue(works.complete)
+        for link in (AUTHOR, 'http://ficbook.net/authors/83326', 'http://www.ficbook.net:80/authors/83326/'):
+            with self.subTest(link=link):
+                self.assertEqual(extract_download_url(f'Профиль {link}'), link)
+                with patch('src.sources.discovery._read', side_effect=read) as fetch:
+                    works = load_author(link)
+                self.assertEqual(fetch.call_args_list[0].args[1], AUTHOR)
+                self.assertEqual(works.title, 'Автор & имя')
+                self.assertEqual([work.title for work in works.works], ['Первая', 'Вторая'])
+                self.assertTrue(works.complete)
+
+    def test_http_profile_link_requires_the_ficbook_host_and_default_port(self):
+        for link in ('http://ficbook.net.example.org/authors/83326', 'http://ficbook.net:8080/authors/83326',
+                     'http://reader@ficbook.net/authors/83326'):
+            with self.subTest(link=link):
+                self.assertIsNone(extract_download_url(link))
 
     def test_ao3_search_builds_encoded_native_filters(self):
         def read(opener, url, allowed):

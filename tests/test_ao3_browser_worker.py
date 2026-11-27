@@ -55,6 +55,15 @@ class BrowserWorkerTests(unittest.TestCase):
             browser.assert_not_called()
             self.assertEqual(handler.respond.call_args.args[0], 503)
 
+    def test_browser_failure_is_forwarded_as_a_bad_gateway(self):
+        handler = object.__new__(Handler)
+        handler.path = '/works/123'
+        handler.respond = Mock()
+        payload = b'{"work_id":"123","error":"navigation_timeout","stage":"html_export"}'
+        with patch('browser.server.download', return_value=payload):
+            handler.do_GET()
+        handler.respond.assert_called_once_with(502, payload)
+
     def test_timed_out_job_restarts_container_to_reap_detached_browser_processes(self):
         import subprocess
         handler = object.__new__(Handler)

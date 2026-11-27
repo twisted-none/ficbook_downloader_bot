@@ -21,6 +21,7 @@ from src.sources.safe_http import build_safe_opener, require_https_url
 
 
 _AUTHOR = re.compile(r'/authors/([0-9]{1,20})(?:/fanfics)?/?')
+_HTTP_AUTHOR_ORIGIN = re.compile(r'\Ahttp://((?:www\.)?ficbook\.net)(?::80)?(?=/)', re.I)
 _FICBOOK_WORK = re.compile(rf'/readfic/{FICBOOK_ID_PATTERN}/?', re.I)
 _WORK_SELECTORS = '.fanfic-inline-title a[href], a.fanfic-inline-title[href], .fanfic-block h3 a[href], article h3 a[href]'
 MAX_PAGES = 20
@@ -84,6 +85,7 @@ SEARCH_SOURCES = {
 
 
 def ficbook_author_url(url: str) -> str | None:
+    url = _HTTP_AUTHOR_ORIGIN.sub(r'https://\1', url)
     try:
         parts = require_https_url(url, FICBOOK_HOSTS)
     except (ValueError, URLError):
@@ -119,8 +121,9 @@ def _read(opener, url, allowed):
     except (URLError, TimeoutError) as error:
         code = getattr(error, 'code', None)
         if isinstance(error, HTTPError):
-            limited = AO3RateLimitError(error.headers or {}) if code == 429 and urlsplit(url).hostname in {
-                'archiveofourown.org', 'www.archiveofourown.org'} else None
+            limited = (AO3RateLimitError(error.headers or {}, stage='search', transport='http')
+                       if code == 429 and urlsplit(url).hostname in {'archiveofourown.org', 'www.archiveofourown.org'}
+                       else None)
             error.close()
             if limited is not None:
                 raise limited from error
@@ -320,7 +323,10 @@ def load_author(url: str) -> WorkList:
     def allowed(target):
         if ficbook_author_url(target) != base:
             return False
-        query = parse_qsl(urlsplit(target).query, keep_blank_values=True)
+        parts = urlsplit(target)
+        if parts.scheme != 'https':
+            return False
+        query = parse_qsl(parts.query, keep_blank_values=True)
         return not query or (len(query) == 1 and query[0][0] in {'page', 'p'}
                              and re.fullmatch(r'[1-9][0-9]{0,3}', query[0][1]))
 

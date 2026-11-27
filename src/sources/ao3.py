@@ -14,6 +14,7 @@ from src.sources.ao3_status import AO3MaintenanceError, AO3RateLimitError
 
 
 logger = logging.getLogger(__name__)
+FULL_WORK_QUERY = 'view_full_work=true&view_adult=true'
 
 
 class AO3WorkUnavailableError(Exception):

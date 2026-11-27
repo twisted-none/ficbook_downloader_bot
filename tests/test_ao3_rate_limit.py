@@ -28,9 +28,13 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch('requests.adapters.HTTPAdapter.send', return_value=response), \
                 patch('src.sources.ao3_http.read_bounded', return_value=b'Limited'), \
+                self.assertLogs('src.sources.ao3_status', 'WARNING') as logs, \
                 self.assertRaises(AO3RateLimitError) as caught:
-            AO3Adapter().send(Mock())
+            request = SimpleNamespace(url=URL + '?view_full_work=true&private=fixture-value')
+            AO3Adapter().send(request)
         self.assertEqual(caught.exception.retry_after, 720)
+        self.assertIn('stage=full_work transport=http', logs.output[0])
+        self.assertNotIn('fixture-value', logs.output[0])
         response.close.assert_called_once()
 
     def test_browser_server_forwards_rate_limit(self):
@@ -43,6 +47,27 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
         with patch('browser.server.download', return_value=payload):
             handler.do_GET()
         handler.respond.assert_called_once_with(429, payload)
+
+    def test_browser_rate_limit_reports_html_export_stage_to_bot(self):
+        import json
+        from src.sources.ao3_browser import fetch_bundle
+
+        from browser.server import Handler
+        handler = Handler.__new__(Handler)
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.wfile = Mock()
+        handler.respond(429, json.dumps({'retry_after': '720', 'stage': 'html_export'}).encode())
+        headers = dict(call.args for call in handler.send_header.call_args_list)
+        error = HTTPError(URL, 429, 'Limited', headers, None)
+        with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
+                patch('src.sources.ao3_browser.build_opener', return_value=Mock(open=Mock(side_effect=error))), \
+                self.assertLogs('src.sources.ao3_status', 'WARNING') as logs, \
+                self.assertRaises(AO3RateLimitError) as caught:
+            fetch_bundle(URL)
+        self.assertEqual(caught.exception.retry_after, 720)
+        self.assertIn('stage=html_export transport=camoufox', logs.output[0])
 
     def test_retry_after_seconds_date_and_invalid_value(self):
         self.assertEqual(AO3RateLimitError({'Retry-After': '720'}).retry_after, 720)
@@ -59,6 +84,18 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queues.record_ao3_rate_limit(7200, now=now), 7200)
         queues.clear_ao3_rate_limit()
         self.assertEqual(queues.record_ao3_rate_limit(None, now=now), 300)
+
+    async def test_admin_queue_shows_time_until_next_ao3_attempt(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
+        queues = DownloadQueuePool()
+        entry = SimpleNamespace(payload={'url': URL, 'token': 'queued-ao3'})
+        queues.saved_jobs = SimpleNamespace(entries={1: entry}, deferred=set(), paused=False)
+        queues.ao3_retry_at = 280.1
+        with patch.object(app, 'monotonic', return_value=100):
+            await app.on_queue_command(message, 1, queues)
+        reply = message.answer.await_args.args[0]
+        self.assertIn('AO3: выполняется 0, ждёт 1', reply)
+        self.assertIn('следующая попытка примерно через 4 мин.', reply)
 
     def test_search_and_suggestions_preserve_retry_after(self):
         def limited():

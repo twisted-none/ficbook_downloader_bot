@@ -22,8 +22,15 @@ class Maintenance(Exception):
 
 
 class RateLimited(Exception):
-    def __init__(self, retry_after):
+    def __init__(self, retry_after, stage):
         self.retry_after = retry_after
+        self.stage = stage
+
+
+class BrowserFailure(Exception):
+    def __init__(self, reason, stage):
+        self.reason = reason
+        self.stage = stage
 
 
 def work_document(page):
@@ -95,8 +102,12 @@ def run(identifier):
         page.on('response', record_status)
         downloads = []
         page.on('download', lambda download: downloads.append(download))
+        navigation_failure = None
 
-        def navigate(url):
+        def navigate(url, stage):
+            nonlocal navigation_failure, page_status
+            navigation_failure = None
+            page_status = 0
             try:
                 response = page.goto(url, wait_until='domcontentloaded', timeout=25000)
                 if page.evaluate('''() => {
@@ -110,19 +121,23 @@ def run(identifier):
                 }'''):
                     raise Maintenance()
                 if response and response.status == 429:
-                    raise RateLimited(response.headers.get('retry-after', ''))
+                    raise RateLimited(response.headers.get('retry-after', ''), stage)
                 if response and response.status in {401, 404}:
-                    raise ValueError(f'AO3 HTTP {response.status}')
-                if response and response.status == 403 and not response.headers.get('cf-mitigated') == 'challenge':
-                    raise ValueError('AO3 denied public access')
-            except Error:
+                    raise BrowserFailure(f'http_{response.status}', stage)
+                if response and response.status == 403:
+                    if response.headers.get('cf-mitigated') != 'challenge':
+                        raise BrowserFailure('http_403', stage)
+                    navigation_failure = 'browser_challenge'
+            except Error as error:
                 # A file download interrupts navigation by design; the download event owns the result.
                 if not downloads:
+                    navigation_failure = ('navigation_timeout' if isinstance(error, BrowserTimeout)
+                                          else 'navigation_error')
                     return False
             return True
 
         if status_probe:
-            navigate(origin)
+            navigate(origin, 'status')
             try:
                 page.wait_for_function("document.title.toLowerCase().startsWith('home | archive of our own') && !!document.querySelector('#main')",
                                        timeout=12000)
@@ -131,7 +146,7 @@ def run(identifier):
             available = page.evaluate("document.title.toLowerCase().startsWith('home | archive of our own') && !!document.querySelector('#main')")
             return {'work_id': 'status', 'status': 'available' if available and page_status == 200 else 'unknown'}
 
-        navigate(origin + '?view_full_work=true&view_adult=true')
+        navigate(origin + '?view_full_work=true&view_adult=true', 'full_work')
         try:
             page.locator('#workskin h2.title').wait_for(timeout=12000)
         except BrowserTimeout:
@@ -140,15 +155,15 @@ def run(identifier):
         if document and complete(page):
             return {'work_id': identifier, 'page': document, 'download': ''}
         # Open the ordinary work first, preserving this anonymous browser session for Download.
-        navigate(origin + '?view_adult=true')
+        navigate(origin + '?view_adult=true', 'work_page')
         try:
             page.locator('#workskin h2.title').wait_for(timeout=12000)
         except BrowserTimeout:
-            raise ValueError('AO3 did not expose a public work') from None
+            raise BrowserFailure(navigation_failure or 'work_page_incomplete', 'work_page') from None
         document = work_document(page)
         # No work metadata means login/private/mystery/challenge, never a reason to request a file.
         if not document or not page.locator('dd.chapters').count():
-            raise ValueError('Missing public work metadata')
+            raise BrowserFailure('missing_work_metadata', 'work_page')
         links = page.locator('li.download a[href]').evaluate_all('(links) => links.map(link => link.href)')
         target = next((link for link in links if allowed_url(link)
                        and urlsplit(link).path.startswith(f'/downloads/{identifier}/')
@@ -156,23 +171,23 @@ def run(identifier):
         if target is None:
             # Official routes identify a work by ID; the filename is cosmetic.
             target = f'https://archiveofourown.org/downloads/{identifier}/work.html'
-        navigate(origin + '/navigate?view_adult=true')
-        navigate(target)
+        navigate(origin + '/navigate?view_adult=true', 'chapter_index')
+        navigate(target, 'html_export')
         if not downloads:
             # Some responses are inline HTML, rather than attachments.
-            if urlsplit(page.url).path.startswith(f'/downloads/{identifier}/'):
+            if page_status == 200 and urlsplit(page.url).path.startswith(f'/downloads/{identifier}/'):
                 html = page.content()
                 return {'work_id': identifier, 'page': document, 'download': html}
-            raise ValueError('AO3 did not provide its HTML download')
+            raise BrowserFailure(navigation_failure or 'html_export_unavailable', 'html_export')
         download = downloads[-1]
         parts = urlsplit(download.url)
         if (not allowed_url(download.url) or not parts.path.startswith(f'/downloads/{identifier}/')
                 or not parts.path.endswith('.html')):
             download.cancel()
-            raise ValueError('Unexpected download destination')
+            raise BrowserFailure('unexpected_download', 'html_export')
         path = Path(download.path())
         if path.stat().st_size > MAX_BYTES:
-            raise ValueError('AO3 file too large')
+            raise BrowserFailure('response_too_large', 'html_export')
         return {'work_id': identifier, 'page': document, 'download': path.read_text(encoding='utf-8')}
 
 
@@ -185,7 +200,9 @@ if __name__ == '__main__':
     except Maintenance:
         bundle = {'work_id': identifier, 'maintenance': True}
     except RateLimited as error:
-        bundle = {'work_id': identifier, 'rate_limited': True, 'retry_after': error.retry_after}
+        bundle = {'work_id': identifier, 'rate_limited': True, 'retry_after': error.retry_after, 'stage': error.stage}
+    except BrowserFailure as error:
+        bundle = {'work_id': identifier, 'error': error.reason, 'stage': error.stage}
     result = json.dumps(bundle, ensure_ascii=False).encode('utf-8')
     if len(result) > MAX_BYTES:
         raise SystemExit(3)

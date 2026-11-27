@@ -3,14 +3,19 @@ from __future__ import annotations
 import unittest
 from io import BytesIO
 from xml.etree import ElementTree as ET
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
+
+from fanficfare.fetchers.base_fetcher import FetcherResponse
 
 from src.exporters.epub import build_epub
 from src.exporters.fb2 import build_fb2
 from src.exporters.formats import build_docx, build_pdf, build_txt
-from src.sources.ficbook import FicbookAccount, FicbookClient
+from src.sources.ao3 import FULL_WORK_QUERY
+from src.sources.ao3_status import AO3RateLimitError
+from src.sources.ficbook import FicbookAccount, FicbookClient, FicbookRateLimitError
 from src.core.limits import ResponseLimitError
+from tests.test_ao3_browser import PAGE
 from tests.test_ficbook_metadata import FakeStory
 
 
@@ -43,6 +48,7 @@ class AO3DownloadTests(unittest.TestCase):
         adapter = Mock()
         adapter.url = WORK_URL
         adapter.addurl = '?view_adult=true'
+        adapter.get_request_redirected.return_value = ('<html>Chapter list required</html>', WORK_URL)
         adapter.get_chapters.return_value = links
         adapter.get_request.side_effect = [menu, html if html is not None else export_html(count)]
         adapter.getChapterTextNum.return_value = '<p>Fallback body</p>'
@@ -50,6 +56,41 @@ class AO3DownloadTests(unittest.TestCase):
         client._get_story_metadata = Mock(return_value=FakeStory({'title': 'Book', 'author': 'Author', 'description': 'Summary'}))
         client._extract_cover_image = Mock(return_value=None)
         return client, adapter
+
+    def test_public_full_page_download_uses_one_request_with_original_chapter_link(self):
+        url = f'{WORK_URL}?{FULL_WORK_QUERY}'
+        page = PAGE.replace('2/2', '2/4').replace('>Second</h3>',
+            '><a href="/works/1/chapters/297">Second</a></h3>')
+        with patch('fanficfare.fetchers.RequestsFetcher.request',
+                   return_value=FetcherResponse(page.encode(), url)) as request:
+            story = FicbookClient().download(WORK_URL + '/chapters/297', chapter_numbers={2})
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args[:2], ('GET', url))
+        self.assertEqual(story.title, 'Book & title')
+        self.assertEqual(story.status, 'в процессе')
+        self.assertEqual(len(story.chapters), 1)
+        self.assertEqual(story.chapters[0].source_url, WORK_URL + '/chapters/297')
+        self.assertIn('Second text', story.chapters[0].html)
+        self.assertNotIn('First text', story.chapters[0].html)
+
+    def test_initial_full_page_rate_limit_does_not_run_another_transport(self):
+        with patch('fanficfare.fetchers.RequestsFetcher.request',
+                   side_effect=AO3RateLimitError({'Retry-After': '720'})) as request, \
+                patch('src.sources.ao3_browser.download_browser_work') as browser, \
+                self.assertRaises(FicbookRateLimitError) as caught:
+            FicbookClient().download(WORK_URL)
+        request.assert_called_once()
+        browser.assert_not_called()
+        self.assertEqual(caught.exception.retry_after, 720)
+
+    def test_unavailable_fast_path_can_use_standard_loader_without_a_browser_service(self):
+        client, adapter = self.setup_client()
+        adapter.get_request_redirected.side_effect = TimeoutError()
+        with patch.dict('os.environ', {'AO3_BROWSER_URL': ''}):
+            story = client.download(WORK_URL)
+        self.assertEqual(len(story.chapters), 2)
+        adapter.get_request_redirected.assert_called_once_with(f'{WORK_URL}?{FULL_WORK_QUERY}')
+        adapter.getChapterTextNum.assert_not_called()
 
     def test_downloads_one_html_file_instead_of_fourteen_chapters(self) -> None:
         client, adapter = self.setup_client(14)

@@ -263,7 +263,8 @@ def _public_response(url, host, params=(), *, post=False, referer=None):
     except (URLError, TimeoutError) as error:
         suffix = f' (HTTP {error.code})' if isinstance(error, HTTPError) else ''
         if isinstance(error, HTTPError):
-            limited = AO3RateLimitError(error.headers or {}) if error.code == 429 and host == 'archiveofourown.org' else None
+            limited = (AO3RateLimitError(error.headers or {}, stage='search', transport='http')
+                       if error.code == 429 and host == 'archiveofourown.org' else None)
             error.close()
             if limited is not None:
                 raise limited from error

@@ -8,6 +8,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from html import escape
 import logging
+from math import ceil
 import re
 import sqlite3
 from secrets import token_urlsafe
@@ -583,11 +584,14 @@ async def on_queue_command(
     lines = ['Загрузки на паузе.' if saved and saved.paused else 'Очередь загрузок']
     deferred_sites = ({site_key(saved.entries[entry_id].payload['url']) for entry_id in saved.deferred}
                       if saved is not None else set())
+    ao3_retry_in = download_queues.ao3_retry_at - monotonic()
     for key in dict.fromkeys(site_key('https://' + host) for host in SUPPORTED_HOST_MARKERS):
         active, waiting = counts.get(key, (0, 0))
         outage = ' · техработы' if key in deferred_sites or download_queues.is_site_unavailable(key) else ''
-        if key == 'archiveofourown.org' and download_queues.ao3_retry_at > monotonic():
+        if key == 'archiveofourown.org' and ao3_retry_in > 0:
             outage = ' · пауза после ограничения запросов'
+            if waiting and not (saved and saved.paused):
+                outage += f' · следующая попытка примерно через {ceil(ao3_retry_in / 60)} мин.'
         lines.append(f'{site_display_name("https://" + key)}: выполняется {active}, ждёт {waiting}{outage}')
     await message.answer('\n'.join(lines))
 

@@ -21,8 +21,8 @@ from urllib3.exceptions import NewConnectionError, ProtocolError, TimeoutError a
 from src.core.limits import (ResponseLimitError, bounded_sleep, check_deadline, current_limits,
                              read_bounded, request_timeout)
 from src.sources.fanficfare_http import SafeFanficFareFetcher
-from src.sources.ao3 import require_available_work
-from src.sources.ao3_status import AO3RateLimitError, require_no_maintenance
+from src.sources.ao3 import FULL_WORK_QUERY, require_available_work
+from src.sources.ao3_status import AO3RateLimitError, ao3_request_stage, require_no_maintenance
 from src.sources.collection_http import BrowserCollectionClient
 from src.sources.safe_http import (DeadlineHTTPResponse, UnsafeRequestError,
                                    require_https_url, resolve_addresses)
@@ -141,7 +141,7 @@ class AO3Adapter(HTTPAdapter):
             response._content_consumed = True
             if response.status_code == 429:
                 require_no_maintenance(payload)
-                raise AO3RateLimitError(response.headers)
+                raise AO3RateLimitError(response.headers, stage=ao3_request_stage(request.url), transport='http')
             return response
         finally:
             response.close()
@@ -210,7 +210,9 @@ class AO3RequestsFetcher(RequestsFetcher):
         probe = (urlunsplit(parts._replace(path=parts.path.removesuffix('/navigate'), query='view_adult=true'))
                  if (method == 'GET' and parameters is None and json is None
                      and re.fullmatch(r'/works/\d+/navigate', parts.path)) else None)
-        result = self._request_page(method, url, headers=headers, parameters=parameters, json=json, probe=probe)
+        attempts = 1 if parts.query == FULL_WORK_QUERY else 3
+        result = self._request_page(method, url, headers=headers, parameters=parameters, json=json,
+                                    probe=probe, attempts=attempts)
         if probe and result.redirecturl and urlsplit(result.redirecturl).path in {'', '/'}:
             # AO3 sends unrevealed work indexes home; FFF mistakes home for a login wall.
             response = self._request_page('GET', probe, headers=headers, attempts=1)
@@ -267,7 +269,9 @@ class AO3RequestsFetcher(RequestsFetcher):
                     else:
                         require_no_maintenance(getattr(error, 'data', None) or b'')
                     if getattr(error, 'code', getattr(error, 'status_code', None)) == 429:
-                        raise AO3RateLimitError(getattr(error, 'headers', None) or {}) from error
+                        raise AO3RateLimitError(getattr(error, 'headers', None) or {},
+                                                stage=ao3_request_stage(probe if access_probe else url),
+                                                transport=transport) from error
                     failures.append(_failure_summary(transport, error))
                     if isinstance(error, HTTPError):
                         error.close()

@@ -24,10 +24,10 @@ def download(identifier):
         ], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
             env=environment, start_new_session=True)
         try:
-            if process.wait(timeout=165) != 0:
-                raise ValueError('Browser did not return a complete work')
-            if output.tell() > MAX_BYTES:
-                raise ValueError('Browser response too large')
+            exit_code = process.wait(timeout=165)
+            if exit_code or output.tell() > MAX_BYTES:
+                reason = 'response_too_large' if exit_code == 3 or not exit_code else 'worker_exit'
+                return json.dumps({'work_id': identifier, 'error': reason}).encode()
             output.seek(0)
             payload = output.read(MAX_BYTES + 1)
             result = json.loads(payload)
@@ -55,9 +55,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         if code == 429:
-            retry_after = json.loads(body).get('retry_after')
+            limit = json.loads(body)
+            retry_after = limit.get('retry_after')
             if isinstance(retry_after, str) and len(retry_after) <= 128 and '\r' not in retry_after and '\n' not in retry_after:
                 self.send_header('Retry-After', retry_after)
+            stage = limit.get('stage')
+            if stage in ('status', 'full_work', 'work_page', 'chapter_index', 'html_export'):
+                self.send_header('X-AO3-Stage', stage)
         self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(body)
@@ -76,6 +80,8 @@ class Handler(BaseHTTPRequestHandler):
             code = 409 if result.get('maintenance') is True else 200
             if result.get('rate_limited') is True:
                 code = 429
+            elif result.get('error'):
+                code = 502
             self.respond(code, payload)
         except subprocess.TimeoutExpired:
             try:
@@ -85,8 +91,10 @@ class Handler(BaseHTTPRequestHandler):
                 # Firefox may create a separate process group. Ending PID 1's child
                 # lets Docker reap the whole cgroup before restart, including those processes.
                 os._exit(1)
-        except (ValueError, OSError):
-            self.respond(502, b'{"error":"unavailable"}')
+        except ValueError:
+            self.respond(502, b'{"error":"invalid_worker_response"}')
+        except OSError:
+            self.respond(502, b'{"error":"worker_start_error"}')
         finally:
             SLOT.release()
 

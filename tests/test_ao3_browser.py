@@ -117,6 +117,22 @@ class AO3BrowserTests(unittest.TestCase):
                 self.assertRaises(BrowserDownloadError):
             fetch_bundle(URL)
 
+    def test_bad_gateway_logs_only_allowed_diagnostic_labels(self):
+        import io
+        from urllib.error import HTTPError
+        from unittest.mock import Mock
+        from src.sources.ao3_browser import BrowserDownloadError, fetch_bundle
+
+        body = b'{"error":"navigation_timeout","stage":"html_export","detail":"private-fixture"}'
+        error = HTTPError(URL, 502, 'Bad Gateway', {}, io.BytesIO(body))
+        with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
+                patch('src.sources.ao3_browser.build_opener', return_value=Mock(open=Mock(side_effect=error))), \
+                self.assertLogs('src.sources.ao3_browser', 'WARNING') as logs, \
+                self.assertRaises(BrowserDownloadError):
+            fetch_bundle(URL)
+        self.assertIn('reason=navigation_timeout stage=html_export', logs.output[0])
+        self.assertNotIn('private-fixture', logs.output[0])
+
     def test_native_ficbook_success_never_calls_browser(self):
         from src.core.models import Story
         expected = Story('Book', 'Writer', 'https://ficbook.net/readfic/123')

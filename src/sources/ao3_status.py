@@ -6,14 +6,36 @@ import os
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
+AO3_REQUEST_STAGES = ('status', 'full_work', 'work_page', 'chapter_index', 'chapter',
+                      'html_export', 'login', 'search', 'other')
+
+
+def ao3_request_stage(url: str) -> str:
+    parts = urlsplit(url)
+    path = parts.path.rstrip('/')
+    if not path:
+        return 'status'
+    if path.startswith('/downloads/'):
+        return 'html_export'
+    if path.endswith('/navigate'):
+        return 'chapter_index'
+    if '/chapters/' in path:
+        return 'chapter'
+    if path.startswith('/works/'):
+        return 'full_work' if 'view_full_work=true' in parts.query.split('&') else 'work_page'
+    if path == '/users/login':
+        return 'login'
+    return 'other'
+
 
 class AO3RateLimitError(Exception):
-    def __init__(self, headers):
+    def __init__(self, headers, *, stage=None, transport=None):
         super().__init__('AO3 HTTP 429: запросы временно ограничены.')
         value = headers.get('Retry-After', '')
         try:
@@ -22,6 +44,10 @@ class AO3RateLimitError(Exception):
             self.retry_after = max(1, delay)
         except (ValueError, TypeError, OverflowError):
             self.retry_after = None
+        if transport is not None:
+            stage = stage if stage in AO3_REQUEST_STAGES else 'unknown'
+            logger.warning('ao3_rate_limit_request stage=%s transport=%s retry_after_seconds=%s',
+                           stage, transport, self.retry_after)
 
 
 class AO3MaintenanceError(Exception):
@@ -69,7 +95,7 @@ def _probe_http_status() -> AO3SiteStatus:
             response = session.get('https://archiveofourown.org/', timeout=(8, 20))
             try:
                 if response.status_code == 429:
-                    raise AO3RateLimitError(response.headers)
+                    raise AO3RateLimitError(response.headers, stage='status', transport='http')
                 if is_maintenance(response.content):
                     return AO3SiteStatus.MAINTENANCE
                 soup = BeautifulSoup(response.content, 'lxml')

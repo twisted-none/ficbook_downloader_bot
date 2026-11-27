@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from html import escape
+from http.client import IncompleteRead
 from http.cookiejar import CookieJar
 import json
 import logging
@@ -25,7 +26,7 @@ from fanficfare import adapters, exceptions
 from fanficfare.configurable import Configuration
 from fanficfare.exceptions import HTTPErrorFFF
 
-from src.sources.ao3 import AO3WorkUnavailableError, download_html_chapters
+from src.sources.ao3 import AO3WorkUnavailableError, FULL_WORK_QUERY, download_html_chapters
 from src.sources.ao3_status import AO3MaintenanceError, AO3RateLimitError
 from src.sources.collections import FicbookCollection, load_collection
 from src.sources.fikbooks import FikbooksClient, FikbooksError, FikbooksNotFoundError, FikbooksRateLimitError
@@ -48,7 +49,7 @@ from src.sources.ranobelib import (
 from src.core.models import Chapter, ChapterPreview, CoverImage, Story, StoryPreview
 from src.core.progress import report_title
 from src.core.covers import is_ficbook_placeholder
-from src.core.limits import (ResourceLimitError, bounded_operation, check_chapter_count,
+from src.core.limits import (ResourceLimitError, ResponseLimitError, bounded_operation, check_chapter_count,
                              bounded_sleep as sleep, check_deadline, read_bounded,
                              request_timeout, validate_preview, validate_story)
 from src.sources.fanficfare_http import SafeSourceConfiguration
@@ -627,13 +628,21 @@ class FicbookClient:
         progress: Callable[[str], None] | None,
         chapter_numbers: set[int] | frozenset[int] | None,
     ) -> Story:
+        is_ao3 = _site_key(normalized) == 'archiveofourown.org'
         try:
             adapter = self._adapter_for(normalized, account)
+            if is_ao3:
+                whole_work = self._download_full_ao3_work(adapter, normalized, chapter_numbers)
+                if whole_work is not None:
+                    report_title(progress, whole_work.title)
+                    count = len(whole_work.chapters)
+                    _report(progress, f'Скачиваю главы: {count}/{count}')
+                    return whole_work
             story = self._get_story_metadata(adapter, normalized)
             report_title(progress, story.getMetadata('title'))
             chapter_links = adapter.get_chapters()
             selected_chapters = select_chapter_links(chapter_links, chapter_numbers)
-            if _site_key(normalized) == 'archiveofourown.org':
+            if is_ao3:
                 downloaded = download_html_chapters(
                     adapter, normalized, chapter_links, selected_chapters,
                     story.getMetadata('description') or '', progress, self._pause_between_requests,
@@ -675,6 +684,32 @@ class FicbookClient:
                                            retry_after=getattr(exc, 'retry_after', None)) from exc
             raise _friendly_download_error(normalized, exc) from exc
         return self._story_from_fanficfare_metadata(story, normalized, chapters)
+
+    @staticmethod
+    def _download_full_ao3_work(
+        adapter: Any, url: str, chapter_numbers: set[int] | frozenset[int] | None,
+    ) -> Story | None:
+        from src.sources.ao3_browser import BrowserDownloadError, enabled_for, parse_browser_work, work_id
+        from src.sources.ao3_http import is_transient_ao3_error
+
+        try:
+            identifier = work_id(url)
+            full_url = f'https://archiveofourown.org/works/{identifier}?{FULL_WORK_QUERY}'
+            page, target = adapter.get_request_redirected(full_url)
+            if work_id(target) == identifier:
+                return parse_browser_work(url, {'page': page, 'download': ''}, chapter_numbers)
+        except (BrowserDownloadError, ResponseLimitError):
+            pass  # The existing loader can still handle incomplete or oversized full pages.
+        except Exception as error:
+            # The standard adapter handles login and missing works, and retains its
+            # existing transport retries when the browser service is unavailable.
+            retry_with_standard_loader = (
+                isinstance(error, HTTPErrorFFF) and error.status_code in (401, 403, 404, 410)
+                or is_transient_ao3_error(error)
+            )
+            if not retry_with_standard_loader or enabled_for(url, error):
+                raise
+        return None
 
     def _fanficfare_chapter_html(
         self, adapter: Any, url: str, chapter_url: str, chapter_index: int,
@@ -867,18 +902,29 @@ class FicbookClient:
                 "Content-Type": "application/x-www-form-urlencoded",
             },
         )
-        try:
-            with opener.open(request, timeout=request_timeout()) as response:
-                return read_bounded(response).decode("cp1251", "replace")
-        except (HTTPError, URLError) as exc:
-            if _is_rate_limited(exc):
-                raise FicbookRateLimitError("Hogwartsnet временно ограничил запросы.", technical=repr(exc)) from exc
-            if isinstance(exc, URLError) and isinstance(exc.reason, ssl.SSLError):
-                raise FicbookError(
-                    "Не удалось проверить защищённое соединение с Hogwartsnet. Попробуй повторить позже.",
-                    technical="Hogwartsnet TLS verification failed.",
-                ) from exc
-            raise _friendly_download_error(url, exc) from exc
+        for attempt in (1, 2):
+            try:
+                with opener.open(request, timeout=request_timeout()) as response:
+                    return read_bounded(response).decode("cp1251", "replace")
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead, ssl.SSLError) as exc:
+                if isinstance(exc, HTTPError):
+                    exc.close()
+                if _is_rate_limited(exc):
+                    raise FicbookRateLimitError("Hogwartsnet временно ограничил запросы.", technical=repr(exc)) from exc
+                cause = exc.reason if isinstance(exc, URLError) and not isinstance(exc, HTTPError) else exc
+                if isinstance(cause, ssl.SSLError):
+                    raise FicbookError(
+                        "Не удалось проверить защищённое соединение с Hogwartsnet. Попробуй повторить позже.",
+                        technical="Hogwartsnet TLS verification failed.",
+                    ) from exc
+                transient = (isinstance(cause, (TimeoutError, ConnectionError, IncompleteRead))
+                             or getattr(exc, 'code', None) in (502, 503, 504))
+                if attempt == 1 and data is None and transient:
+                    sleep(1)
+                    continue
+                if isinstance(cause, IncompleteRead):
+                    raise _friendly_download_error(url, ConnectionError('Incomplete Hogwartsnet response')) from exc
+                raise _friendly_download_error(url, exc) from exc
 
     def _hogwartsnet_metadata(self, soup: BeautifulSoup, source_url: str) -> dict[str, Any]:
         head = soup.select_one("td.fichead")

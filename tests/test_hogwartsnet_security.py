@@ -71,6 +71,22 @@ class HogwartsnetSecurityTests(unittest.TestCase):
         payload = parse_qs(request.data.decode("cp1251"))
         self.assertEqual(payload, {"id": ["test-reader"], "pwd": ["dummy-password"]})
 
+    def test_read_timeout_retries_get_then_returns_the_page(self) -> None:
+        opener = fake_opener()
+        with patch('src.sources.ficbook.read_bounded',
+                   side_effect=[TimeoutError('The read operation timed out'), b'chapter']), \
+                patch('src.sources.ficbook.sleep') as wait:
+            self.assertEqual(self.client._hogwartsnet_open(opener, STORY_URL), 'chapter')
+        self.assertEqual(opener.open.call_count, 2)
+        wait.assert_called_once_with(1)
+
+    def test_login_timeout_is_handled_without_repeating_post(self) -> None:
+        opener = fake_opener()
+        with patch('src.sources.ficbook.read_bounded', side_effect=TimeoutError('The read operation timed out')), \
+                self.assertRaisesRegex(FicbookError, 'Hogwartsnet сейчас не отвечает'):
+            self.client._hogwartsnet_open(opener, STORY_URL, data=b'test=credentials')
+        opener.open.assert_called_once()
+
     def test_unsafe_requests_are_rejected_before_network_io(self) -> None:
         urls = (
             STORY_URL.replace("https:", "http:"),
