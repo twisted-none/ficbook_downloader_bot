@@ -1,0 +1,7 @@
+[Unit]
+Description=Back up the Ficbook bot PostgreSQL database
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ficbook-postgres-backup

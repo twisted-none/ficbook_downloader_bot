@@ -2,6 +2,7 @@ import unittest
 import json
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from bs4 import BeautifulSoup
@@ -9,7 +10,8 @@ from bs4 import BeautifulSoup
 from src.bot.discovery import ResultsView, _page
 from src.bot.ficbook_search import Form, _edit, _render
 from src.sources.catalog_filters import CATALOG_GROUPS, catalog_params
-from src.sources.discovery import (SEARCH_SOURCES, WorkList, WorkResult, _wattpad_matches, load_author, search_works)
+from src.sources.discovery import (FicbookSearchChallenge, SEARCH_SOURCES, WorkList, WorkResult, _wattpad_matches,
+                                   load_author, search_works)
 from src.sources.ficbook_search import GROUPS, FicbookSearch, FicbookSearchError, Option, Pairing, lookup, parse_value
 from src.sources.share_links import extract_download_url
 
@@ -18,6 +20,16 @@ AUTHOR = 'https://ficbook.net/authors/83326'
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_cloudflare_challenge_keeps_the_full_ficbook_search_url(self):
+        source = SEARCH_SOURCES['ficbook']
+        filters = FicbookSearch({'title': (Option('Гарри & Джинни', 'Гарри & Джинни'),)})
+        opener = MagicMock()
+        opener.open.side_effect = HTTPError(source.url, 403, 'Forbidden', {'CF-Mitigated': 'challenge'}, None)
+        with patch('src.sources.discovery.build_safe_opener', return_value=opener), \
+                self.assertRaises(FicbookSearchChallenge) as caught:
+            search_works(source, '', filters)
+        self.assertEqual(caught.exception.url, opener.open.call_args.args[0].full_url)
+        self.assertIn(('title', 'Гарри & Джинни'), parse_qsl(urlsplit(caught.exception.url).query))
     def test_all_download_platforms_have_search(self):
         self.assertEqual(set(SEARCH_SOURCES), {'ficbook', *CATALOG_GROUPS})
         self.assertTrue({'fikbooks', 'wattpad', 'hogwartsnet', 'zahleb', 'litnet', 'ranobelib', 'ao3'}

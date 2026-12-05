@@ -8,19 +8,21 @@ import signal
 import subprocess
 import tempfile
 import threading
+from urllib.parse import parse_qs, urlsplit
 
 MAX_BYTES = 16 * 1024 * 1024
 SLOT = threading.BoundedSemaphore(1)
+SEARCH_SLOT = threading.BoundedSemaphore(1)
 
 
-def download(identifier):
+def download(identifier, *, search=False):
     with tempfile.TemporaryDirectory(prefix='ao3-') as home, tempfile.TemporaryFile() as output:
         environment = {'PATH': '/opt/browser/bin:/usr/local/bin:/usr/bin:/bin', 'HOME': home,
                        'XDG_CACHE_HOME': home + '/cache', 'XDG_CONFIG_HOME': home + '/config',
                        'TMPDIR': home, 'PYTHONUNBUFFERED': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
         process = subprocess.Popen([
             '/usr/bin/xvfb-run', '-a', '-s', '-screen 0 1440x1100x24 -nolisten tcp',
-            '/opt/browser/bin/python', '-I', '/app/browser/run.py', identifier,
+            '/opt/browser/bin/python', '-I', '/app/browser/ficbook_search.py' if search else '/app/browser/run.py', identifier,
         ], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
             env=environment, start_new_session=True)
         try:
@@ -43,6 +45,8 @@ def download(identifier):
 
 
 class Handler(BaseHTTPRequestHandler):
+    search_only = False
+
     def setup(self):
         super().setup()
         self.connection.settimeout(180)
@@ -69,16 +73,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/health':
             return self.respond(200, b'{"ok":true}')
-        match = re.fullmatch(r'/works/([1-9][0-9]{0,15})', self.path)
-        if match is None and self.path != '/status':
+        parts = urlsplit(self.path)
+        search = parts.path == '/search/ficbook'
+        if search != self.search_only:
             return self.respond(404, b'{}')
-        if not SLOT.acquire(blocking=False):
+        search_target = ''
+        if search:
+            query = parse_qs(parts.query)
+            if set(query) != {'url'} or len(query['url']) != 1:
+                return self.respond(400, b'{}')
+            search_target = query['url'][0]
+            target = urlsplit(search_target)
+            if (len(search_target) > 8192 or target.scheme != 'https'
+                    or target.netloc not in {'ficbook.net', 'www.ficbook.net'}
+                    or not re.fullmatch(r'/find(?:-fanfics-[0-9]{1,20})?/?', target.path)):
+                return self.respond(400, b'{}')
+        match = re.fullmatch(r'/works/([1-9][0-9]{0,15})', self.path)
+        if not search and match is None and self.path != '/status':
+            return self.respond(404, b'{}')
+        slot = SEARCH_SLOT if search else SLOT
+        if not slot.acquire(blocking=False):
             return self.respond(503, b'{"error":"busy"}')
         try:
-            payload = download('status' if self.path == '/status' else match[1])
+            payload = download(search_target, search=True) if search else download('status' if self.path == '/status' else match[1])
             result = json.loads(payload)
+            if search:
+                print(json.dumps({'event': 'ficbook_search_browser', 'stage': 'results',
+                                  'reason': result.get('error', 'completed'),
+                                  'http_status': result.get('http_status', 0),
+                                  'duration_ms': result.get('duration_ms', 0),
+                                  'results': len(result.get('items', [])), 'error_type': result.get('error_type', '')}), flush=True)
             code = 409 if result.get('maintenance') is True else 200
-            if result.get('rate_limited') is True:
+            if result.get('rate_limited') is True or search and result.get('error') == 'rate_limited':
                 code = 429
             elif result.get('error'):
                 code = 502
@@ -96,8 +122,13 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.respond(502, b'{"error":"worker_start_error"}')
         finally:
-            SLOT.release()
+            slot.release()
+
+
+class SearchHandler(Handler):
+    search_only = True
 
 
 if __name__ == '__main__':
-    ThreadingHTTPServer(('0.0.0.0', 8000), Handler).serve_forever()
+    handler = SearchHandler if os.getenv('BROWSER_SERVICE') == 'ficbook-search' else Handler
+    ThreadingHTTPServer(('0.0.0.0', 8000), handler).serve_forever()

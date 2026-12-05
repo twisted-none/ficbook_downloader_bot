@@ -9,6 +9,7 @@ from src.core.download_queue import (
     PREMIUM_PRIORITY,
     DownloadQueue,
     DownloadQueuePool,
+    suspend_download_slot,
 )
 
 
@@ -18,6 +19,29 @@ class FakeAccount:
 
 
 class DownloadQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_paused_site_leaves_active_slot_for_other_platform_even_if_queue_is_full(self):
+        pool = DownloadQueuePool(max_jobs=1, max_active=1)
+        ao3 = pool.for_url('https://archiveofourown.org/works/1')
+        hogwarts = pool.for_url('https://hogwartsnet.ru/mfanf/ffshowfic.php?fid=1')
+        waiting, recover = asyncio.Event(), asyncio.Event()
+
+        async def paused_job():
+            async with suspend_download_slot():
+                waiting.set()
+                await recover.wait()
+            return 'ao3'
+
+        task = asyncio.create_task(ao3.run(paused_job))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            self.assertEqual(await asyncio.wait_for(hogwarts.run(
+                lambda: asyncio.sleep(0, result='hogwarts'), admin_retry=True), 1), 'hogwarts')
+            recover.set()
+            self.assertEqual(await asyncio.wait_for(task, 1), 'ao3')
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_failed_initial_status_does_not_block_queue(self) -> None:
         queue = DownloadQueue()
 

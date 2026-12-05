@@ -51,24 +51,32 @@ class RetryClaim:
     def record_sent(self, fmt: str) -> None:
         if fmt not in self.request.formats or fmt in self.request.sent_formats:
             raise ValueError('Unexpected delivered format')
-        row = self.db.execute(
-            """UPDATE alert_retries SET
-                sent_formats = array_append(sent_formats, %s),
-                delivered = formats <@ array_append(sent_formats, %s)
-               WHERE token = %s RETURNING sent_formats, delivered""",
-            (fmt, fmt, self.request.token),
-        ).fetchone()
-        if row is None:
-            raise RuntimeError('Retry request expired during delivery')
-        self.request = replace(self.request, sent_formats=tuple(row['sent_formats']), delivered=row['delivered'])
+        self.request = _record_sent(self.db, self.request, fmt)
 
     def close(self) -> None:
         _release_connection(self.db, self.connection, self.request.token, True)
 
 
+def _record_sent(db: Connection, request: AlertRetry, fmt: str) -> AlertRetry:
+    row = db.execute(
+        """UPDATE alert_retries SET
+            sent_formats = CASE WHEN %s = ANY(sent_formats) THEN sent_formats ELSE array_append(sent_formats, %s) END,
+            delivered = formats <@ array_append(sent_formats, %s)
+           WHERE token = %s AND %s = ANY(formats) RETURNING sent_formats, delivered""",
+        (fmt, fmt, fmt, request.token, fmt),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError('Retry request expired during delivery')
+    return replace(request, sent_formats=tuple(row['sent_formats']), delivered=row['delivered'])
+
+
 class AlertRetryStore:
     def __init__(self, connect: Callable[[], AbstractContextManager[Connection]]):
         self.connect = connect
+
+    def record_queued_sent(self, request: AlertRetry, fmt: str) -> AlertRetry:
+        with self.connect() as db:
+            return _record_sent(db, request, fmt)
 
     @staticmethod
     def initialize(db: Connection) -> None:

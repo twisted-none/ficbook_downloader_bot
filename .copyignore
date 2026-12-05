@@ -72,11 +72,12 @@ backups/
 *.sqlite3-wal
 *.sqlite3-shm
 *.db
-*.dump
 backup*.sql
 dump*.sql
 
-# Keep .env available for deployment; exclude only the example
+# Keep the bot's .env available for deployment; PostgreSQL admin credentials stay on the server.
+.env.postgres
+**/.env.postgres
 .env.example
 **/.env.example
 

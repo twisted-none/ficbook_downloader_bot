@@ -14,16 +14,16 @@ HOSTS = frozenset({'archiveofourown.org', 'www.archiveofourown.org',
                    'download.archiveofourown.org', 'challenges.cloudflare.com'})
 
 
-def allowed_url(url):
+def allowed_url(url, hosts=HOSTS):
     try:
-        require_https_url(url.split('#', 1)[0], HOSTS)
+        require_https_url(url.split('#', 1)[0], hosts)
         return True
     except Exception:
         return False
 
 
-def connect_target(authority):
-    if authority not in {host + ':443' for host in HOSTS}:
+def connect_target(authority, hosts=HOSTS):
+    if authority not in {host + ':443' for host in hosts}:
         raise ValueError('Unsafe destination')
     addresses = resolve_addresses(authority[:-4], 443)
     for family, kind, protocol, _, address in addresses:
@@ -56,7 +56,7 @@ class _Tunnel(socketserver.BaseRequestHandler):
                 self.server.connections += 1
                 if self.server.connections > 200:
                     return
-            with connect_target(authority) as upstream:
+            with connect_target(authority, self.server.hosts) as upstream:
                 self.request.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
                 while time.monotonic() < self.server.deadline:
                     readable, _, _ = select.select([self.request, upstream], [], [], 1)
@@ -81,8 +81,9 @@ class _Server(socketserver.ThreadingTCPServer):
 
 
 @contextmanager
-def native_transport():
+def native_transport(hosts=HOSTS):
     with _Server(('127.0.0.1', 0), _Tunnel) as server:
+        server.hosts = hosts
         server.slots = threading.BoundedSemaphore(32)
         server.lock = threading.Lock()
         server.connections = server.bytes = 0

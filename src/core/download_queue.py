@@ -4,6 +4,8 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from math import ceil
 from time import monotonic
@@ -26,6 +28,7 @@ AO3_MAX_FALLBACK_COOLDOWN = 3600
 logger = logging.getLogger(__name__)
 QueueCallback = Callable[["QueueEstimate"], Awaitable[None]]
 StartedCallback = Callable[[], Awaitable[None]]
+_active_ticket: ContextVar[_Ticket | None] = ContextVar('active_download_ticket', default=None)
 
 
 class QueueFullError(Exception):
@@ -53,6 +56,28 @@ class _Ticket:
     priority: int
     continuation: bool = False
     ready: bool = False
+    holds_active_slot: bool = False
+
+
+@asynccontextmanager
+async def suspend_download_slot():
+    ticket = _active_ticket.get()
+    if ticket is None or not ticket.holds_active_slot:
+        yield
+        return
+    capacity = ticket.queue._capacity
+    async with capacity.condition:
+        ticket.holds_active_slot = False
+        capacity.active -= 1
+        capacity.condition.notify_all()
+    try:
+        yield
+    finally:
+        if not asyncio.current_task().cancelling():
+            async with capacity.condition:
+                await capacity.condition.wait_for(lambda: capacity.active < capacity.max_active)
+                capacity.active += 1
+                ticket.holds_active_slot = True
 
 
 class SiteScheduler:
@@ -222,15 +247,16 @@ class DownloadQueue:
         user_id: int | None = None,
         continuation: bool = False,
         on_completed: Callable[[T], Awaitable[None]] | None = None,
+        admin_retry: bool = False,
     ) -> T:
         token = object()
         level = PREMIUM_PRIORITY if priority else REGULAR_PRIORITY
         if priority_level is not None:
             level = max(REGULAR_PRIORITY, priority_level)
         async with self._condition:
-            if self._capacity.jobs >= self._capacity.max_jobs:
+            if not admin_retry and self._capacity.jobs >= self._capacity.max_jobs:
                 raise QueueFullError("Download queue is full")
-            self._capacity.jobs += 1
+            self._capacity.jobs += not admin_retry
             self._waiting.add(token)
             ticket = _Ticket(self, token, user_id if user_id is not None else token, level, continuation)
             self._scheduler.waiting.append(ticket)
@@ -250,6 +276,7 @@ class DownloadQueue:
                 self._discard_waiting(token)
                 self._scheduler.start(ticket)
                 self._capacity.active += 1
+                ticket.holds_active_slot = True
                 self._active_token = token
                 self._active_started_at = monotonic()
                 started = True
@@ -259,16 +286,22 @@ class DownloadQueue:
             if on_started:
                 await on_started()
             await self._wait_for_turn()
-            result = await job()
+            context = _active_ticket.set(ticket)
+            try:
+                result = await job()
+            finally:
+                _active_ticket.reset(context)
             if on_completed:
                 await on_completed(result)
             return result
         finally:
             async with self._condition:
-                self._capacity.jobs -= 1
+                self._capacity.jobs -= not admin_retry
                 if started and self._active_token is token:
                     self._scheduler.active.pop(token, None)
-                    self._capacity.active -= 1
+                    if ticket.holds_active_slot:
+                        self._capacity.active -= 1
+                        ticket.holds_active_slot = False
                     self._active_token = None
                     self._active_started_at = 0.0
                 elif not started:

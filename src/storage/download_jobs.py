@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 
 from src.storage.library import Library
+from src.sources.registry import site_key
 
 
 restoring_job: ContextVar[int | None] = ContextVar('restoring_job', default=None)
@@ -44,13 +45,15 @@ class DownloadJobs:
         self.entries = {row[0]: SavedDownload(row[0], json.loads(row[1]), json.loads(row[2]))
                         for row in self.db.execute('SELECT id, payload, checkpoint FROM downloads '
                                                    'WHERE bot_id = ? ORDER BY id', (bot_id,))}
+        self._regular_count = sum(not entry.payload.get('alert') for entry in self.entries.values())
         self.paused = self.db.execute('SELECT 1 FROM paused WHERE bot_id = ?', (bot_id,)).fetchone() is not None
         self.cutoff = 0
         self.generation = 0
         self.deferred: set[int] = set()
 
     def add(self, payload: dict, *, retry_token: str | None = None) -> SavedDownload:
-        if len(self.entries) >= self.capacity:
+        regular = not payload.get('alert')
+        if regular and self._regular_count >= self.capacity:
             raise OverflowError('Persistent download queue is full')
         with self.db:
             if retry_token:
@@ -61,6 +64,7 @@ class DownloadJobs:
                                      (self.bot_id, json.dumps(payload)))
         entry = SavedDownload(cursor.lastrowid, payload)
         self.entries[entry.id] = entry
+        self._regular_count += regular
         return entry
 
     def save(self, entry: SavedDownload, **changes) -> None:
@@ -75,7 +79,9 @@ class DownloadJobs:
             if delivered and (follow := entry.payload.get('follow')):
                 self.library.record_delivery(entry.payload['message']['from_user']['id'], follow)
             self.db.execute('DELETE FROM downloads WHERE id = ? AND bot_id = ?', (entry.id, self.bot_id))
-        self.entries.pop(entry.id, None)
+        removed = self.entries.pop(entry.id, None)
+        if removed is not None and not removed.payload.get('alert'):
+            self._regular_count -= 1
         self.deferred.discard(entry.id)
 
     def pause(self) -> int:
@@ -93,6 +99,23 @@ class DownloadJobs:
         self.generation += 1
         self.cutoff = 0
         self.deferred.clear()
+
+    def restore_candidates(self, running, failed):
+        if self.paused and not self.cutoff:
+            return
+        retry_sites = {site_key(self.entries[entry_id].payload['url']) for entry_id in running
+                       if entry_id in self.entries and self.entries[entry_id].payload.get('alert')}
+        for entry in self.entries.values():
+            if entry.id in running or entry.id in failed:
+                continue
+            if self.paused and (entry.id > self.cutoff or entry.id in self.deferred):
+                continue
+            if entry.payload.get('alert'):
+                site = site_key(entry.payload['url'])
+                if site in retry_sites:
+                    continue
+                retry_sites.add(site)
+            yield entry
 
     @asynccontextmanager
     async def collection_slot(self, user_id: int):

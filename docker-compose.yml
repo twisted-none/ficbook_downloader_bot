@@ -4,12 +4,16 @@ services:
     container_name: ficbook-bot
     restart: unless-stopped
     stop_grace_period: 2m
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       BOT_TOKEN: ${BOT_TOKEN:?BOT_TOKEN is required}
       TELEGRAM_TEST_MODE: "0"
       AO3_BROWSER_URL: http://ao3-browser:8000
+      FICBOOK_SEARCH_BROWSER_URL: http://ficbook-search-browser:8000
       DATABASE_URL: ${DATABASE_URL}
       METRICS_HOST: ${METRICS_HOST:-0.0.0.0}
       METRICS_PORT: ${METRICS_PORT:-8000}
@@ -22,8 +26,24 @@ services:
     networks:
       - default
       - ao3-browser
+      - ficbook-search-browser
 
-  ao3-browser:
+  postgres:
+    image: postgres:15
+    container_name: ficbook-postgres
+    restart: unless-stopped
+    env_file:
+      - /srv/projects/data/ficbook_downloader_bot/postgres.env
+    volumes:
+      - /srv/projects/data/ficbook_downloader_bot/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, postgres]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  ao3-browser: &browser_service
     build:
       context: .
       dockerfile: browser/Dockerfile
@@ -44,7 +64,18 @@ services:
       - ao3-browser
       - ao3-egress
 
+  ficbook-search-browser:
+    <<: *browser_service
+    environment:
+      BROWSER_SERVICE: ficbook-search
+    networks:
+      - ficbook-search-browser
+      - ficbook-search-egress
+
 networks:
   ao3-browser:
     internal: true
   ao3-egress:
+  ficbook-search-browser:
+    internal: true
+  ficbook-search-egress:

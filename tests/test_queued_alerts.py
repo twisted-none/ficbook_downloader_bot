@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import replace
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -28,6 +29,10 @@ class QueuedAlertTests(unittest.IsolatedAsyncioTestCase):
             self.claim.request = replace(self.claim.request, sent_formats=sent,
                                          delivered=set(sent) == set(self.claim.request.formats))
         self.claim.record_sent.side_effect = receipt
+        def queued_receipt(request, fmt):
+            receipt(fmt)
+            return self.claim.request
+        self.store.record_queued_sent = Mock(side_effect=queued_receipt)
 
     async def click(self, **kwargs):
         await helpers.AlertRedeliveryTests.call(self, **kwargs)
@@ -71,6 +76,32 @@ class QueuedAlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.saved.entries), 3)
         self.download.assert_not_awaited()
 
+    async def test_hundred_alerts_survive_restart_and_start_independently_per_site(self):
+        self.saved.capacity = 1
+        ordinary = self.saved.add({'url': 'https://ficbook.net/readfic/123'})
+        ao3 = 'https://archiveofourown.org/works/'
+        hogwarts = 'https://hogwartsnet.ru/mfanf/ffshowfic.php?fid=99'
+        ranobe = 'https://ranobelib.me/ru/book/100--example'
+        urls = [f'{ao3}{index + 1}' for index in range(98)] + [hogwarts, ranobe]
+        def claim(token, *args):
+            return SimpleNamespace(request=replace(self.retry, token=token, url=urls[int(token[2:])]), close=Mock())
+        self.store.claim.side_effect = claim
+        await asyncio.gather(*(self.click(token=f'a_{index}', message_id=index + 1) for index in range(100)))
+        await self.click(token='a_0', message_id=1)
+        self.assertEqual(len(self.saved.entries), 101)
+        self.assertEqual(self.store.claim.call_count, 100)
+        self.download.assert_not_awaited()
+
+        reopened = DownloadJobs(self.path, self.bot.id, 1)
+        self.addCleanup(reopened.db.close)
+        with self.assertRaises(OverflowError):
+            reopened.add({'url': 'https://ficbook.net/readfic/124'})
+        first = list(reopened.restore_candidates({ordinary.id}, set()))
+        self.assertEqual({entry.payload['url'] for entry in first}, {ao3 + '1', hogwarts, ranobe})
+        ao3_entry = next(entry for entry in first if entry.payload['url'].startswith(ao3))
+        next_jobs = list(reopened.restore_candidates({ordinary.id, ao3_entry.id}, set()))
+        self.assertEqual({entry.payload['url'] for entry in next_jobs}, {hogwarts, ranobe})
+
     async def test_save_failure_keeps_original_alert(self):
         with patch.object(self.saved, 'add', side_effect=RuntimeError('disk full')):
             await self.click()
@@ -93,6 +124,7 @@ class QueuedAlertTests(unittest.IsolatedAsyncioTestCase):
         [entry] = self.saved.entries.values()
         async def download(message, request, delivery):
             self.assertEqual(request.chapter_numbers, (2, 4))
+            self.assertEqual(self.claim.close.call_count, 2)
             await delivery.record_sent('epub')
             await delivery.record_sent('fb2')
             return True
@@ -198,3 +230,31 @@ class QueuedAlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(entry.id, self.saved.entries)
         self.assertEqual(self.claim.request.sent_formats, ('epub',))
         self.claim.close.assert_called()
+
+    async def test_local_receipt_is_reconciled_after_database_failure_and_restart(self):
+        await self.click()
+        [entry] = self.saved.entries.values()
+        sync_receipt = self.store.record_queued_sent.side_effect
+        self.store.record_queued_sent.side_effect = RuntimeError('Database unavailable')
+
+        async def send_epub(message, request, delivery):
+            await delivery.record_sent('epub')
+
+        self.download.side_effect = send_epub
+        self.assertFalse(await self.process(entry))
+        self.assertEqual(entry.checkpoint['sent_formats'], ['epub'])
+        self.assertNotIn('retry_failure', entry.checkpoint)
+
+        reopened = DownloadJobs(self.path, self.bot.id, 20)
+        self.addCleanup(reopened.db.close)
+        self.saved = self.service.saved_jobs = reopened
+        self.store.record_queued_sent.side_effect = sync_receipt
+
+        async def send_remaining(message, request, delivery):
+            self.assertEqual(delivery.sent_formats, ('epub',))
+            await delivery.record_sent('fb2')
+
+        self.download.side_effect = send_remaining
+        [restored] = reopened.entries.values()
+        self.assertTrue(await self.process(restored))
+        self.assertFalse(reopened.entries)

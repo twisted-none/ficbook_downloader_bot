@@ -1,14 +1,14 @@
 from dataclasses import dataclass, field
 from html import escape
+import logging
 from secrets import token_urlsafe
 
 from aiogram import F
-from aiogram.filters import Command, or_f
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from src.bot.ficbook_search import clear_form, register_ficbook_search, start_form
 from src.bot.sessions import ExpiringDict
-from src.bot.subscriptions import SEARCH_BUTTON, has_subscription
+from src.bot.subscriptions import has_subscription
 from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, lookup_result, lookup_status, shorten_label
 from src.bot.author_watch import WATCH_AUTHOR_BUTTON, subscribe_author
 from src.core.download_queue import BATCH_LIMIT, QueueFullError
@@ -20,6 +20,7 @@ from src.sources.discovery import DiscoveryError, SEARCH_SOURCES, WorkList, load
 PAGE_SIZE = 5
 _views = ExpiringDict(max_entries=200)
 _inputs = ExpiringDict()
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -98,19 +99,27 @@ def clear_search(message):
     return _inputs.pop((message.chat.id, message.from_user.id), None) or form
 
 
+async def start_search(message, analytics_store):
+    if not message.from_user:
+        return
+    try:
+        subscribed = await has_subscription(analytics_store, message.from_user.id)
+    except Exception:
+        logger.exception('Could not check subscription before opening search')
+        await message.answer('Сейчас не удалось проверить подписку. Попробуй открыть поиск чуть позже.')
+        return
+    if not subscribed:
+        await message.answer('Поиск доступен по подписке. Подробнее в /subscribe.')
+        return
+    clear_search(message)
+    await message.answer('На какой площадке ищем?', reply_markup=_markup([
+        [InlineKeyboardButton(text=source.name, callback_data=f'storysearch:{key}')]
+        for key, source in SEARCH_SOURCES.items()
+    ]))
+
+
 def register_discovery_handlers(router, download, download_batch):
     register_ficbook_search(router, _show)
-
-    @router.message(or_f(Command('search'), F.text == SEARCH_BUTTON))
-    async def start_search(message, analytics_store):
-        if not await has_subscription(analytics_store, message.from_user.id):
-            await message.answer('Поиск доступен по подписке. Подробнее в /subscribe.')
-            return
-        clear_search(message)
-        await message.answer('На какой площадке ищем?', reply_markup=_markup([
-            [InlineKeyboardButton(text=source.name, callback_data=f'storysearch:{key}')]
-            for key, source in SEARCH_SOURCES.items()
-        ]))
 
     @router.callback_query(F.data.startswith('storysearch:'))
     async def select_source(callback, analytics_store):

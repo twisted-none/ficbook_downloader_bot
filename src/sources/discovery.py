@@ -17,7 +17,7 @@ from src.sources.catalog_filters import ao3_tag_param
 from src.sources.ficbook_search import EXCLUSIONS, FicbookSearch
 from src.sources.ficbook_search import HOSTS as FICBOOK_HOSTS
 from src.sources.registry import FICBOOK_ID_PATTERN, FIKBOOKS_PATH, ZAHLEB_PATH, normalize_url
-from src.sources.safe_http import build_safe_opener, require_https_url
+from src.sources.safe_http import build_safe_opener, is_cloudflare_challenge, require_https_url
 
 
 _AUTHOR = re.compile(r'/authors/([0-9]{1,20})(?:/fanfics)?/?')
@@ -30,6 +30,12 @@ MAX_RESULTS = 500
 
 class DiscoveryError(Exception):
     pass
+
+
+class FicbookSearchChallenge(DiscoveryError):
+    def __init__(self, url: str) -> None:
+        super().__init__('Ficbook показывает браузерную проверку. Твой запрос и фильтры сохранены.')
+        self.url = url
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,15 +118,22 @@ def _results(soup, url, hosts, work_path, selector):
 
 
 def _read(opener, url, allowed):
+    parts = urlsplit(url)
+    ficbook_search = parts.hostname in FICBOOK_HOSTS and bool(re.fullmatch(r'/find(?:-fanfics-[0-9]+)?/?', parts.path))
     request = Request(url, headers={'User-Agent': 'FicbookDownloadBot/1.0', 'Accept-Language': 'ru,en;q=0.8'})
     try:
         with opener.open(request, timeout=request_timeout()) as response:
+            if ficbook_search and is_cloudflare_challenge(response.headers):
+                raise FicbookSearchChallenge(url)
             if not allowed(response.geturl()):
                 raise DiscoveryError('Сайт перенаправил запрос на другую страницу.')
             payload = read_bounded(response)
     except (URLError, TimeoutError) as error:
         code = getattr(error, 'code', None)
         if isinstance(error, HTTPError):
+            if ficbook_search and is_cloudflare_challenge(error.headers or {}):
+                error.close()
+                raise FicbookSearchChallenge(url) from error
             limited = (AO3RateLimitError(error.headers or {}, stage='search', transport='http')
                        if code == 429 and urlsplit(url).hostname in {'archiveofourown.org', 'www.archiveofourown.org'}
                        else None)
@@ -129,7 +142,11 @@ def _read(opener, url, allowed):
                 raise limited from error
         suffix = f' (HTTP {code})' if code else ''
         raise DiscoveryError(f'Не удалось открыть список работ{suffix}. Попробуй позже.') from error
-    return BeautifulSoup(payload, 'lxml'), response.geturl()
+    soup = BeautifulSoup(payload, 'lxml')
+    if (ficbook_search and not soup.select_one(_WORK_SELECTORS)
+            and not re.search(r'ничего не найдено|работы не найдены|по (?:вашему|твоему) запросу.{0,60}не найден[оы]|0[ ]+(?:работ|фанфиков)', soup.get_text(' ', strip=True), re.I)):
+        raise FicbookSearchChallenge(url)
+    return soup, response.geturl()
 
 
 def _search_ranobelib(source, title, params):
@@ -438,7 +455,16 @@ def search_works(source: SearchSource, title: str, filters: dict[str, str] | Fic
     pending, seen, works = [url], set(), {}
     while pending and len(seen) < MAX_PAGES and len(works) < MAX_RESULTS:
         target = pending.pop(0)
-        soup, effective = _read(opener, target, allowed)
+        try:
+            soup, effective = _read(opener, target, allowed)
+        except FicbookSearchChallenge:
+            from src.sources.ficbook_search_browser import read_search, SearchBrowserError
+            try:
+                soup, effective = read_search(target, allowed)
+            except SearchBrowserError as browser_error:
+                if browser_error.reason in {'browser_challenge', 'browser_unavailable'}:
+                    raise FicbookSearchChallenge(url) from browser_error
+                raise DiscoveryError(str(browser_error)) from browser_error
         seen.update((target, effective))
         if ficbook:
             soup = soup.select_one('#result') or soup.select_one('main') or soup

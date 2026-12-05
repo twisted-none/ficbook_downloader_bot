@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 RETRY_NOTICE = 'Проблема со скачиванием исправлена. Вот ваша работа:'
 RETRY_PREFIX = 'alert:retry:'
 STATUS_HEADER = '\n\nПовторная отправка\n'
-# A claim holds one pool connection; leave two of the four for normal downloads.
-MAX_ACTIVE_REDELIVERIES = 2
+# Only direct retries keep a session lock for the entire download.
+MAX_DIRECT_REDELIVERIES = 2
 
 
 def retry_keyboard(token: str, *, busy: bool = False) -> InlineKeyboardMarkup:
@@ -60,6 +60,7 @@ class AlertRedelivery:
         self.saved_jobs = saved_jobs
         self.schedule = schedule
         self.enqueuing: set[str] = set()
+        self.admission = asyncio.Semaphore(2)
 
     async def close(self) -> None:
         tasks = tuple(self.tasks)
@@ -149,6 +150,27 @@ class AlertRedelivery:
             await closing
             raise
 
+    async def _claim(self, message: Message, token: str):
+        acquisition = asyncio.create_task(asyncio.to_thread(
+            self.store.claim, token, message.bot.id, message.chat.id, message.message_id))
+        try:
+            return await asyncio.shield(acquisition)
+        except asyncio.CancelledError:
+            claim = await acquisition
+            if claim is not None:
+                await self._close_claim(claim)
+            raise
+
+    async def _read_queued_request(self, message: Message, token: str) -> AlertRetry | None:
+        async with self.admission:
+            claim = await self._claim(message, token)
+            if claim is None:
+                return None
+            try:
+                return claim.request
+            finally:
+                await self._close_claim(claim)
+
     async def enqueue(self, message: Message, token: str, callback: CallbackQuery) -> None:
         retry_id = uuid4().hex[:12]
         log_retry(logger, 'alert_retry_clicked', retry_id=retry_id, alert_id=message.message_id)
@@ -156,7 +178,6 @@ class AlertRedelivery:
             await self._answer(callback, 'Сохраняю заявку в очередь.')
             return
         self.enqueuing.add(token)
-        claim = None
         try:
             existing = next((entry for entry in self.saved_jobs.entries.values()
                              if entry.payload.get('alert', {}).get('token') == token), None)
@@ -173,21 +194,14 @@ class AlertRedelivery:
                 else:
                     await self._answer(callback, 'Эта заявка уже обрабатывается.')
                 return
-            acquisition = asyncio.create_task(asyncio.to_thread(
-                self.store.claim, token, message.bot.id, message.chat.id, message.message_id))
-            try:
-                claim = await asyncio.shield(acquisition)
-            except asyncio.CancelledError:
-                claim = await acquisition
-                raise
-            if claim is None:
+            request = await self._read_queued_request(message, token)
+            if request is None:
                 await self._answer(callback, 'Алерт истёк, недоступен или уже обрабатывается.')
                 return
-            if claim.request.delivered:
+            if request.delivered:
                 await self._answer(callback, 'Работа уже отправлена.')
                 await self._delete(message, token)
                 return
-            request = claim.request
             target = self._target(request, self.main_bot)
             key = download_key(request.user_id, request.chat_id, request.url, request.formats,
                                request.cover_enabled, request.chapter_numbers, request.opening_page)
@@ -201,11 +215,6 @@ class AlertRedelivery:
                 message=target.model_dump(mode='json', exclude_none=True),
                 alert={'token': token, 'bot_id': message.bot.id, 'message': self._snapshot(message), 'queued': True},
             ))
-            admitted, claim = claim, None
-            try:
-                await self._close_claim(admitted)
-            except Exception:
-                logger.warning('Could not release retry admission claim; broken session discarded')
             log_retry(logger, 'alert_retry_queued', retry_id=retry_id, alert_id=message.message_id, url=request.url)
             await self._answer(callback, 'Работа добавлена в очередь.')
             await self._delete(message, token, queued=True)
@@ -215,16 +224,9 @@ class AlertRedelivery:
             log_retry(logger, 'alert_retry_enqueue_failed', retry_id=retry_id, alert_id=message.message_id, error=error)
             await self._answer(callback, 'Не удалось сохранить заявку. Алерт оставлен для повторной попытки.')
         finally:
-            try:
-                if claim is not None:
-                    try:
-                        await self._close_claim(claim)
-                    except Exception:
-                        logger.warning('Could not release retry admission claim; broken session discarded')
-            finally:
-                self.enqueuing.discard(token)
-                if self.schedule is not None:
-                    self.schedule()
+            self.enqueuing.discard(token)
+            if self.schedule is not None:
+                self.schedule()
 
     async def _return_alert(self, message: Message, token: str, entry) -> bool:
         message_id = entry.checkpoint.get('returned_message_id')
@@ -247,10 +249,13 @@ class AlertRedelivery:
         entry = (self.saved_jobs.entries.get(restoring_job.get()) if self.saved_jobs is not None else None)
         queued = entry is not None and entry.payload.get('alert', {}).get('token') == token
         log_retry(logger, 'alert_retry_clicked', retry_id=retry_id, alert_id=message.message_id)
-        while callback is None and (token in self.active or len(self.active) >= MAX_ACTIVE_REDELIVERIES):
+        def busy() -> bool:
+            return token in self.active or (not queued and len(self.active) >= MAX_DIRECT_REDELIVERIES)
+
+        while callback is None and busy():
             self.changed.clear()
             await self.changed.wait()
-        if token in self.active or len(self.active) >= MAX_ACTIVE_REDELIVERIES:
+        if busy():
             log_retry(logger, 'alert_retry_rejected', retry_id=retry_id, alert_id=message.message_id, reason='Retry busy')
             await answer('Отправка уже выполняется. Дождись завершения.')
             return
@@ -258,20 +263,43 @@ class AlertRedelivery:
         task = asyncio.current_task()
         self.tasks.add(task)
         claim = None
+        request = None
+
+        def unsynced_formats() -> tuple[str, ...]:
+            if not queued or request is None:
+                return ()
+            return tuple(fmt for fmt in entry.checkpoint.get('sent_formats', ()) if fmt not in request.sent_formats)
+
+        async def record_sent(fmt: str) -> None:
+            nonlocal request
+            if queued:
+                received = entry.checkpoint.get('sent_formats', ())
+                if fmt not in received:
+                    self.saved_jobs.save(entry, sent_formats=[*received, fmt])
+                write = asyncio.create_task(asyncio.to_thread(self.store.record_queued_sent, request, fmt))
+            else:
+                write = asyncio.create_task(asyncio.to_thread(claim.record_sent, fmt))
+            try:
+                updated = await asyncio.shield(write)
+            except asyncio.CancelledError:
+                updated = await write
+                request = claim.request if claim else updated
+                raise
+            request = claim.request if claim else updated
+            log_retry(logger, 'alert_retry_file_sent', retry_id=retry_id,
+                      alert_id=message.message_id, url=request.url, format=fmt)
+
         try:
             if queued:
                 await self._delete(message, token, queued=True)
                 if entry.checkpoint.get('retry_failure'):
                     return await self._return_alert(message, token, entry)
-            # Shield acquisition so cancellation cannot leak a pooled session/advisory lock.
-            acquisition = asyncio.create_task(asyncio.to_thread(
-                self.store.claim, token, message.bot.id, message.chat.id, message.message_id))
-            try:
-                claim = await asyncio.shield(acquisition)
-            except asyncio.CancelledError:
-                claim = await acquisition
-                raise
-            if claim is None:
+            if queued:
+                request = await self._read_queued_request(message, token)
+            else:
+                claim = await self._claim(message, token)
+                request = claim.request if claim is not None else None
+            if request is None:
                 log_retry(logger, 'alert_retry_rejected', retry_id=retry_id, alert_id=message.message_id,
                           reason='Expired, claimed or mismatched alert')
                 await answer('Алерт истёк, недоступен или уже обрабатывается.')
@@ -281,65 +309,62 @@ class AlertRedelivery:
                 if callback is None:
                     await self._status(message, token, 'Не удалось восстановить повторную отправку. Алерт недоступен или истёк.')
                 return True
-            if claim.request.delivered:
+            for fmt in unsynced_formats():
+                await record_sent(fmt)
+            if request.delivered:
                 log_retry(logger, 'alert_retry_succeeded', retry_id=retry_id, alert_id=message.message_id,
-                          url=claim.request.url, already_delivered=True)
+                          url=request.url, already_delivered=True)
                 await answer('Уже отправлено. Удаляю алерт.')
                 await self._delete(message, token)
                 return True
             await answer('Начинаю повторную загрузку.')
             if not queued:
                 await self._status(message, token, 'Повторная отправка выполняется…', busy=True)
-            request = claim.request
             log_retry(logger, 'alert_retry_started', retry_id=retry_id, alert_id=message.message_id,
                       url=request.url, formats=list(request.formats), sent_formats=list(request.sent_formats))
             target = self._target(request, self.main_bot)
-
-            async def record_sent(fmt: str) -> None:
-                write = asyncio.create_task(asyncio.to_thread(claim.record_sent, fmt))
-                try:
-                    await asyncio.shield(write)
-                except asyncio.CancelledError:
-                    await write
-                    raise
-                log_retry(logger, 'alert_retry_file_sent', retry_id=retry_id,
-                          alert_id=message.message_id, url=request.url, format=fmt)
 
             delivery = Redelivery(request.sent_formats, record_sent, alert={
                 'token': token, 'bot_id': message.bot.id,
                 'message': self._snapshot(message), 'queued': queued,
             })
             await self.download(target, request, delivery)
+            if claim is not None:
+                request = claim.request
+            if unsynced_formats():
+                return False
             if delivery.deferred:
                 if not queued:
                     await self._status(message, token, 'Задание сохранено. Повторится после /resume.', busy=True)
-            elif claim.request.delivered:
+            elif request.delivered:
                 log_retry(logger, 'alert_retry_succeeded', retry_id=retry_id,
                           alert_id=message.message_id, url=request.url,
-                          sent_formats=list(claim.request.sent_formats))
+                          sent_formats=list(request.sent_formats))
                 await self._delete(message, token)
                 return True
             else:
                 reason = delivery.failure or 'Не все файлы удалось доставить. Можно повторить попытку.'
                 log_retry(logger, 'alert_retry_failed', retry_id=retry_id, alert_id=message.message_id,
                           url=request.url, reason=reason, error=delivery.error,
-                          sent_formats=list(claim.request.sent_formats))
+                          sent_formats=list(request.sent_formats))
                 if queued:
                     self.saved_jobs.save(entry, retry_failure=reason)
                     return await self._return_alert(message, token, entry)
                 await self._status(message, token, 'Не удалось отправить работу.\n' + reason)
         except asyncio.CancelledError:
             log_retry(logger, 'alert_retry_cancelled', retry_id=retry_id, alert_id=message.message_id,
-                      url=claim.request.url if claim else '')
+                      url=request.url if request else '')
             raise
         except Exception as error:
+            if claim is not None:
+                request = claim.request
             log_retry(logger, 'alert_retry_failed', retry_id=retry_id, alert_id=message.message_id,
-                      url=claim.request.url if claim else '', reason='Unexpected retry failure', error=error)
-            if claim is not None and claim.request.delivered:
+                      url=request.url if request else '', reason='Unexpected retry failure', error=error)
+            if request is not None and request.delivered:
                 await self._delete(message, token)
                 return True
             elif queued:
-                if claim is not None and not entry.checkpoint.get('retry_failure'):
+                if request is not None and not unsynced_formats() and not entry.checkpoint.get('retry_failure'):
                     self.saved_jobs.save(entry, retry_failure='Временный сбой при повторной загрузке. Можно повторить попытку.')
                 return False
             else:

@@ -46,8 +46,8 @@ from src.storage.analytics import AnalyticsStore, UserDownloadSettings, _public_
 from src.storage.alert_retries import AlertRetry, AlertRetryStore
 from src.storage.download_jobs import CollectionRetryExpired, DownloadJobs, restoring_job
 from src.bot.alert_redelivery import AlertRedelivery, Redelivery, RETRY_PREFIX, poll_bots, retry_keyboard
-from src.bot.subscriptions import has_subscription, register_subscription_handlers, subscription_reminder_loop
-from src.bot.discovery import clear_search, register_discovery_handlers, show_author
+from src.bot.subscriptions import SEARCH_BUTTON, has_subscription, register_subscription_handlers, subscription_reminder_loop
+from src.bot.discovery import clear_search, register_discovery_handlers, show_author, start_search
 from src.bot.following import FollowDeliveryPaused, clear_follow_input, follow_loop, register_follow_handlers
 from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, shorten_label
 from src.bot.chapter_buttons import PAGE_SIZE as CHAPTER_BUTTON_PAGE, buttons as _chapter_buttons
@@ -100,6 +100,7 @@ from src.core.download_queue import (
     DownloadQueuePool,
     QueueAssignment,
     QueueFullError,
+    suspend_download_slot,
 )
 from src.core.limits import (ResourceLimitError, ResourceLimits, bounded_async_operation,
                              check_deadline, close_download_workers, current_limits, run_worker, validate_story)
@@ -889,6 +890,7 @@ async def on_support_reply_click(callback: CallbackQuery, admin_chat_id: int | N
 
 
 register_subscription_handlers(router)
+router.message.register(start_search, or_f(Command('search'), F.text == SEARCH_BUTTON))
 
 
 @router.message(F.chat.type == 'private', lambda message: message.from_user and message.from_user.id in _reply_waiting)
@@ -1440,7 +1442,8 @@ async def _run_tracked(
         return None
     try:
         job, created = _jobs.reserve(key, user_id, message.chat.id, kind,
-                                     token=entry.payload['token'] if entry else None)
+                                     token=entry.payload['token'] if entry else None,
+                                     admin_retry=bool(entry and entry.payload.get('alert')))
     except OverflowError:
         if redelivery is not None:
             redelivery.failure = 'Очередь загрузок заполнена. Повтори попытку позже.'
@@ -2177,6 +2180,7 @@ async def _process_download_impl(
                     user_id=message.from_user.id if message.from_user else None,
                     continuation=failover,
                     on_completed=send_completed,
+                    admin_retry=bool(redelivery and redelivery.alert and redelivery.alert.get('queued')),
                 )
                 break
             except (FicbookRateLimitError, FicbookLoginError) as exc:
@@ -2360,7 +2364,8 @@ async def _site_wait(operation: Awaitable[None]) -> None:
     if root_job is not None:
         root_job.waiting_for_site = True
     try:
-        await operation
+        async with suspend_download_slot():
+            await operation
     finally:
         if root_job is not None:
             root_job.waiting_for_site = False
@@ -2634,6 +2639,8 @@ async def run_bot(settings: Settings) -> None:
     redelivery = AlertRedelivery(bot, settings.admin_chat_id, analytics_store.alert_retries, redownload, saved_jobs=saved)
     dispatcher['alert_redelivery'] = redelivery
     restore_tasks: dict[int, asyncio.Task] = {}
+    failed_alert_restores: set[int] = set()
+    shutting_down = False
 
     async def restore(entry):
         context = restoring_job.set(entry.id)
@@ -2655,12 +2662,15 @@ async def run_bot(settings: Settings) -> None:
                 admin_message = Message.model_validate(alert['message']).as_(source)
                 if source.id != alert['bot_id'] or admin_message.chat.id != settings.admin_chat_id:
                     logger.error('Cannot restore alert retry %s: alert bot or admin chat changed', entry.id)
+                    failed_alert_restores.add(entry.id)
+                    saved.deferred.add(entry.id)
                     return
                 while entry.id in saved.entries:
                     if await redelivery.retry(admin_message, alert['token']):
                         saved.finish(entry)
                         break
                     if saved.paused:
+                        saved.deferred.add(entry.id)
                         break
                     await asyncio.sleep(30)
             elif payload['kind'] == 'collection':
@@ -2683,15 +2693,20 @@ async def run_bot(settings: Settings) -> None:
                     chapter_numbers=set(chapters) if chapters is not None else None, opening_page=opening_page)
         except Exception as error:
             logger.error('Could not restore download job %s: %s', entry.id, type(error).__name__)
+            if entry.payload.get('alert'):
+                failed_alert_restores.add(entry.id)
+                saved.deferred.add(entry.id)
         finally:
             restoring_job.reset(context)
             restore_tasks.pop(entry.id, None)
+            if entry.payload.get('alert') and not asyncio.current_task().cancelling():
+                restore_downloads()
 
     def restore_downloads():
-        if saved.paused:
+        if shutting_down:
             return
-        for entry in saved.entries.values():
-            if entry.id not in restore_tasks and _jobs.get(entry.payload['token']) is None:
+        for entry in saved.restore_candidates(restore_tasks, failed_alert_restores):
+            if _jobs.get(entry.payload['token']) is None:
                 restore_tasks[entry.id] = asyncio.create_task(restore(entry))
 
     dispatcher['restore_downloads'] = restore_downloads
@@ -2731,6 +2746,7 @@ async def run_bot(settings: Settings) -> None:
         await poll_bots(dispatcher, bot, redelivery, alert_bot,
                         tasks_concurrency_limit=limits.max_queue_jobs + 64)
     finally:
+        shutting_down = True
         following_task.cancel()
         sessions_task.cancel()
         reminder_task.cancel()

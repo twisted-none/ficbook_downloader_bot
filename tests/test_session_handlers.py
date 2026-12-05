@@ -9,12 +9,41 @@ from aiogram.types import Update
 from src.bot import app
 from src.bot.author_watch import WATCH_AUTHOR_BUTTON, WATCHED_AUTHORS_BUTTON
 from src.bot.following import FOLLOW_BUTTON, FOLLOWING_BUTTON
+from src.bot.ficbook_search import Form, _forms
 from src.bot.subscriptions import DONATE_BUTTON, SEARCH_BUTTON, SUBSCRIBE_BUTTON, SUBSCRIPTION_ADMIN_BUTTON
 from src.bot.types import SettingsDraft, SettingsSession
 from src.core.models import ChapterPreview, StoryPreview
 
 
 class SessionHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_button_opens_menu_during_an_active_text_session(self):
+        dispatcher = Dispatcher()
+        dispatcher.message.handlers.extend(app.router.message.handlers)
+
+        @dispatcher.message.middleware()
+        async def capture_handler(handler, event, data):
+            return data['handler'].callback.__name__
+
+        user_id = 231853
+        key = (user_id, user_id)
+        form = Form()
+        form.naming_preset = True
+        form.busy = True
+        _forms[key] = form
+        app._support_waiting.add(user_id)
+        try:
+            update = Update.model_validate({
+                'update_id': 1,
+                'message': {'message_id': 1, 'date': 1, 'text': SEARCH_BUTTON,
+                            'chat': {'id': user_id, 'type': 'private'},
+                            'from': {'id': user_id, 'is_bot': False, 'first_name': 'Reader'}},
+            })
+            async with Bot('111111:fake_test_token').context() as bot:
+                self.assertEqual(await dispatcher.feed_update(bot, update), 'start_search')
+        finally:
+            _forms.pop(key, None)
+            app._support_waiting.discard(user_id)
+
     async def test_commands_keyboard_labels_and_story_links_route_through_dispatcher(self):
         dispatcher = Dispatcher()
         dispatcher.message.handlers.extend(app.router.message.handlers)

@@ -54,10 +54,10 @@ class JobRegistry:
         self._keys: dict[tuple, ActiveJob] = {}
 
     def reserve(self, key: tuple, user_id: int, chat_id: int, kind: str = 'work', *,
-                token: str | None = None) -> tuple[ActiveJob, bool]:
+                token: str | None = None, admin_retry: bool = False) -> tuple[ActiveJob, bool]:
         if key in self._keys:
             return self._keys[key], False
-        if len(self._jobs) >= self.max_entries:
+        if not admin_retry and len(self._jobs) >= self.max_entries:
             raise OverflowError('Active job capacity reached')
         job = ActiveJob(token or token_urlsafe(9), key, user_id, chat_id, kind)
         self._jobs[job.token] = self._keys[key] = job

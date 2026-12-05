@@ -14,7 +14,7 @@ from src.core.text import is_printable_text
 from src.core.download_queue import AO3ReadPausedError, QueueFullError
 from src.core.limits import ResourceLimitError, run_worker
 from src.sources.catalog_filters import CATALOG_GROUPS, catalog_options, catalog_params
-from src.sources.discovery import DiscoveryError, SEARCH_SOURCES, search_works
+from src.sources.discovery import DiscoveryError, FicbookSearchChallenge, SEARCH_SOURCES, search_works
 from src.sources.ficbook_search import GROUPS, FicbookSearch, FicbookSearchError, Option, Pairing, lookup, parse_value
 
 
@@ -429,6 +429,11 @@ def register_ficbook_search(router, show):
                 _edit(form, action, index)
             if _forms.get(key) is form:
                 await _display(form)
+        except FicbookSearchChallenge as error:
+            if _forms.get(key) is form:
+                markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                    text='Открыть поиск на Ficbook', url=error.url)]])
+                await callback.message.answer(escape(str(error)), reply_markup=markup)
         except (DiscoveryError, FicbookSearchError, AO3ReadPausedError, QueueFullError, ResourceLimitError) as error:
             await callback.message.answer(escape(str(error)))
         finally:
