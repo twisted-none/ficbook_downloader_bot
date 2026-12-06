@@ -46,7 +46,9 @@ from src.storage.analytics import AnalyticsStore, UserDownloadSettings, _public_
 from src.storage.alert_retries import AlertRetry, AlertRetryStore
 from src.storage.download_jobs import CollectionRetryExpired, DownloadJobs, restoring_job
 from src.bot.alert_redelivery import AlertRedelivery, Redelivery, RETRY_PREFIX, poll_bots, retry_keyboard
-from src.bot.subscriptions import SEARCH_BUTTON, has_subscription, register_subscription_handlers, subscription_reminder_loop
+from src.bot.subscriptions import (
+    SEARCH_BUTTON, has_subscription, register_subscription_handlers, subscription_reminder_loop, trial_button,
+)
 from src.bot.discovery import clear_search, register_discovery_handlers, show_author, start_search
 from src.bot.following import FollowDeliveryPaused, clear_follow_input, follow_loop, register_follow_handlers
 from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, shorten_label
@@ -505,13 +507,20 @@ async def on_card_alert_retry(callback: CallbackQuery) -> None:
 
 @router.message(CommandStart())
 async def on_start(message: Message, analytics_store: AnalyticsStore, admin_chat_id: int | None) -> None:
+    offer = None
     if message.from_user:
         await _record_user(analytics_store, message.from_user, started=True)
         try:
             await has_subscription(analytics_store, message.from_user.id)
+            if message.chat.type == 'private':
+                periods = await asyncio.to_thread(analytics_store.subscriptions.access_periods, message.from_user.id)
+                offer = trial_button(periods)
         except Exception:
             logger.warning('Could not look up subscription for keyboard', exc_info=True)
     await message.answer(WELCOME_TEXT, reply_markup=_main_keyboard_for_message(message, admin_chat_id))
+    if offer:
+        await message.answer('Попробуй все возможности подписки бесплатно в течение недели.',
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[offer]]))
 
 
 @router.message(or_f(Command("help"), F.text == "🆘 Поддержка"))

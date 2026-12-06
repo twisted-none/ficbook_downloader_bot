@@ -20,6 +20,7 @@ SUBSCRIBE_BUTTON = '⭐ Подписка'
 DONATE_BUTTON = '🪙 Поддержать автора монетой'
 SEARCH_BUTTON = '🔎 Поиск'
 SUBSCRIPTION_ADMIN_BUTTON = '⭐ Управление подписками'
+TRIAL_BUTTON_TEXT = 'Активировать пробную подписку на 7 дней'
 search_keyboard_users = ExpiringSet()
 PRICE = 50
 PERIOD = 30 * 24 * 60 * 60
@@ -53,6 +54,12 @@ def _renewal_button():
     return InlineKeyboardButton(text='Отключить автопродление', callback_data='subscription:cancel')
 
 
+def trial_button(periods):
+    if periods.get('trial_used') is False and not periods['permanent']:
+        return InlineKeyboardButton(text=TRIAL_BUTTON_TEXT, callback_data='subscription:trial')
+    return None
+
+
 async def has_subscription(analytics_store, user_id):
     if user_id is None or getattr(analytics_store, 'subscriptions', None) is None:
         return False
@@ -72,6 +79,9 @@ def register_subscription_handlers(router):
         periods = await asyncio.to_thread(analytics_store.subscriptions.access_periods, user_id)
         paid_until = periods['paid_until']
         granted_until = periods['granted_until']
+        trial_starts_at = periods.get('trial_starts_at')
+        trial_until = periods.get('trial_until')
+        now = datetime.now(timezone.utc)
         rows = []
         text = ('⭐ <b>Подписка</b>\n\n'
                 '50 ⭐ за 30 дней с автопродлением.\n'
@@ -96,13 +106,22 @@ def register_subscription_handlers(router):
             if granted_until or periods['permanent']:
                 text += '\n\nУ доступа, выданного вручную, нет автопродления.'
             rows.append([InlineKeyboardButton(text='Оформить за 50 ⭐', callback_data='subscription:buy')])
+        if button := trial_button(periods):
+            rows.append([button])
+        if trial_until and trial_until > now:
+            if trial_starts_at > now:
+                text += f'\n\nПробная неделя начнётся {trial_starts_at.astimezone(timezone.utc):%d.%m.%Y в %H:%M} (UTC).'
+                if paid_until:
+                    text += ' При автопродлении Stars бесплатные дни сохранятся на потом.'
+            else:
+                text += '\n\nПробная подписка активна. Автопродления и списаний нет.'
+        ends = [end for end in (paid_until, granted_until, trial_until) if end and end > now]
         if periods['permanent']:
             search_keyboard_users.add(user_id)
             text += '\n\nДоступ к подписке бессрочный.'
-        elif paid_until or granted_until:
+        elif ends:
             search_keyboard_users.add(user_id)
-            expires_at = max(end for end in (paid_until, granted_until) if end is not None)
-            remaining = (expires_at - datetime.now(timezone.utc)).total_seconds()
+            remaining = (max(ends) - now).total_seconds()
             text += f'\n\nДней до окончания доступа — {max(0, ceil(remaining / SECONDS_PER_DAY))}.'
         else:
             search_keyboard_users.discard(user_id)
@@ -113,6 +132,24 @@ def register_subscription_handlers(router):
     async def subscribe(message, analytics_store):
         text, markup = await subscription_view(message.from_user.id, analytics_store)
         await message.answer(text, reply_markup=markup)
+
+    @router.callback_query(F.data == 'subscription:trial', F.message.chat.type == 'private')
+    async def activate_trial(callback, analytics_store, admin_chat_id=None):
+        user_id = callback.from_user.id
+        if callback.message.chat.id != user_id:
+            await callback.answer('Открой /subscribe в личном чате с ботом.', show_alert=True)
+            return
+        activated = await asyncio.to_thread(analytics_store.subscriptions.activate_trial, user_id)
+        await callback.answer('Пробная неделя добавлена.' if activated else 'Пробная неделя недоступна.',
+                              show_alert=not activated)
+        if activated:
+            await callback.message.answer('⭐ Пробная неделя добавлена к подписке.',
+                                          reply_markup=_activated_keyboard(user_id, admin_chat_id))
+        text, markup = await subscription_view(user_id, analytics_store)
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest:
+            logger.debug('Could not refresh trial subscription message', exc_info=True)
 
     @router.message(private, or_f(Command('donate'), F.text == DONATE_BUTTON))
     async def donate(message):
@@ -352,6 +389,7 @@ def register_subscription_handlers(router):
             '<b>Активные подписки</b>\n\n'
             f'Подписки за Stars — {counts["paid"]}\n'
             f'Доступ выдан вручную — {counts["granted"]}\n'
+            f'Пробные подписки — {counts["trial_active"]} активных, всего выдано {counts["trial_total"]}\n'
             f'Всего пользователей с активным доступом — {counts["total"]}'
         )
 
@@ -404,7 +442,7 @@ async def send_subscription_reminders(bot, store):
         if not await asyncio.to_thread(store.claim_reminder, user_id, expires_at):
             continue
         renewal = (_renewal_text(row['renewal_enabled']) if row['paid_until']
-                   else 'У доступа, выданного вручную, нет автопродления.')
+                   else 'Этот период доступа закончится автоматически.')
         expires = expires_at.astimezone(moscow)
         text = (f'⭐ Текущий срок доступа закончится {expires:%d.%m.%Y в %H:%M} по Москве.\n'
                 f'{renewal}\nПроверить подписку можно через /subscribe.')

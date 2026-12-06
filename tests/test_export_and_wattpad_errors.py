@@ -15,6 +15,20 @@ from src.sources.ficbook import FicbookClient, FicbookError, FicbookNotFoundErro
 
 
 class ExportErrorTests(unittest.TestCase):
+    def test_fb2_preserves_emoji_sequences_with_xml_references(self):
+        family = '👩🏽\u200d🚀'
+        flag = '🇷🇺'
+        book = Story(f'Книга {flag}', 'Автор', 'https://ficbook.net/readfic/1',
+                     description=f'Аннотация {family}',
+                     chapters=[Chapter('Глава', f'<p>Текст <em>{family}</em> {flag} 漢字 ❤️</p>')])
+        fb2 = build_fb2(book)
+        self.assertIn(b'&#x1F469;', fb2)
+        self.assertNotIn('👩'.encode(), fb2)
+        text = ''.join(ET.fromstring(fb2).itertext())
+        self.assertIn(f'Книга {flag}', text)
+        self.assertIn(f'Аннотация {family}', text)
+        self.assertIn(f'Текст {family} {flag} 漢字 ❤️', text)
+
     def test_xml_exports_clean_illegal_metadata_and_chapter_text(self):
         book = Story('Na\x01me', 'Author\x00', 'https://ficbook.net/readfic/1',
                      description='Info\x0b here', genres=['Fa\uffffntasy'],

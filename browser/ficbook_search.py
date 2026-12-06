@@ -9,10 +9,11 @@ from camoufox import DefaultAddons
 from camoufox.sync_api import Camoufox
 from playwright.sync_api import Error as BrowserError
 from browser.transport import allowed_url, native_transport
+from browser.cloudflare import CloudflareGuard
 from src.sources.safe_http import require_https_url
 
 HOSTS = frozenset({'ficbook.net', 'www.ficbook.net'})
-SEARCH_RESOURCE_HOSTS = HOSTS | {'static.ficbook.net'}
+SEARCH_RESOURCE_HOSTS = HOSTS | {'static.ficbook.net', 'challenges.cloudflare.com'}
 SELECTOR = '.fanfic-inline-title a[href], a.fanfic-inline-title[href], .fanfic-block h3 a[href], article h3 a[href]'
 
 
@@ -23,11 +24,10 @@ def search_url(url):
     return url
 
 
-def run(url):
+def run(url, events=None):
     search_url(url)
     started = time.monotonic()
     status = 0
-    challenged = False
     with native_transport(SEARCH_RESOURCE_HOSTS) as proxy, Camoufox(
         executable_path='/opt/camoufox/camoufox-bin', headless=False, geoip=False,
         block_webrtc=True, exclude_addons=list(DefaultAddons), timeout=60000,
@@ -50,22 +50,26 @@ def run(url):
         context.route_web_socket('**/*', lambda socket: socket.close())
 
         def observe(response):
-            nonlocal status, challenged
+            nonlocal status
             if response.frame == page.main_frame and response.request.is_navigation_request():
                 status = response.status
-                challenged = response.headers.get('cf-mitigated', '').lower() == 'challenge'
 
         page = context.new_page()
         page.on('response', observe)
+        guard = CloudflareGuard(page, started + 135, events)
         page.goto(url, wait_until='domcontentloaded', timeout=45000)
+        if not guard.wait('search'):
+            return {'error': 'browser_challenge', 'http_status': guard.status}
         deadline = started + 135
         while time.monotonic() < deadline:
             try:
                 search_url(page.url)
                 if status == 429:
                     return {'error': 'rate_limited', 'http_status': status}
-                if challenged or status == 403 and 'just a moment' in page.title().lower():
-                    return {'error': 'browser_challenge', 'http_status': status}
+                if guard.active():
+                    if not guard.wait('search'):
+                        return {'error': 'browser_challenge', 'http_status': guard.status}
+                    continue
                 if status in {401, 403, 404}:
                     return {'error': 'http_error', 'http_status': status}
                 data = page.evaluate(r"""selector => {
@@ -97,11 +101,13 @@ def run(url):
 
 if __name__ == '__main__':
     started = time.monotonic()
+    events = []
     try:
-        result = run(sys.argv[1])
+        result = run(sys.argv[1], events)
     except Exception as error:
         result = {'error': 'timeout' if type(error).__name__ == 'TimeoutError' else 'browser_failed',
                   'error_type': type(error).__name__}
+    result['cloudflare'] = events
     result['work_id'] = sys.argv[1]
     result['duration_ms'] = round((time.monotonic() - started) * 1000)
     sys.stdout.write(json.dumps(result, ensure_ascii=False))

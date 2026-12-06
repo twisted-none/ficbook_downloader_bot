@@ -33,6 +33,16 @@ def download(identifier, *, search=False):
             output.seek(0)
             payload = output.read(MAX_BYTES + 1)
             result = json.loads(payload)
+            for event in result.pop('cloudflare', [])[:40]:
+                if (not isinstance(event, dict) or event.get('stage') not in {
+                        'search', 'status', 'full_work', 'work_page', 'chapter_index', 'html_export'}
+                        or event.get('event') not in {'started', 'clicked', 'completed', 'timeout'}):
+                    continue
+                diagnostic = {key: event[key] for key in ('stage', 'event')}
+                for key in ('http_status', 'clicks', 'duration_ms'):
+                    if type(event.get(key)) is int:
+                        diagnostic[key] = event[key]
+                print(json.dumps({'event': 'cloudflare', 'detail': diagnostic}), flush=True)
             if result.get('work_id') != identifier:
                 raise ValueError('Unexpected work')
             return payload

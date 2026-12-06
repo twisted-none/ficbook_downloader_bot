@@ -1,9 +1,10 @@
-"""Fresh anonymous browser for one public work. No CAPTCHA interaction."""
+"""Fresh anonymous browser for one public work with bounded challenge handling."""
 
 import json
 from pathlib import Path
 import re
 import sys
+import time
 from urllib.parse import urlsplit
 
 sys.path.insert(0, '/app')
@@ -13,6 +14,7 @@ from camoufox.sync_api import Camoufox
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout
 
 from browser.transport import HOSTS, allowed_url, native_transport
+from browser.cloudflare import CloudflareGuard
 
 MAX_BYTES = 16 * 1024 * 1024
 
@@ -60,7 +62,8 @@ def complete(page):
     }''')
 
 
-def run(identifier):
+def run(identifier, events=None):
+    deadline = time.monotonic() + 140
     status_probe = identifier == 'status'
     origin = 'https://archiveofourown.org/' if status_probe else f'https://archiveofourown.org/works/{identifier}'
     with native_transport() as proxy, Camoufox(
@@ -100,6 +103,7 @@ def run(identifier):
             if response.request.is_navigation_request() and response.request.frame == page.main_frame:
                 page_status = response.status
         page.on('response', record_status)
+        guard = CloudflareGuard(page, deadline, events)
         downloads = []
         page.on('download', lambda download: downloads.append(download))
         navigation_failure = None
@@ -110,6 +114,9 @@ def run(identifier):
             page_status = 0
             try:
                 response = page.goto(url, wait_until='domcontentloaded', timeout=25000)
+                if not guard.wait(stage, complete=lambda: bool(downloads)):
+                    raise BrowserFailure('browser_challenge', stage)
+                status = guard.status or (response.status if response else 0)
                 if page.evaluate('''() => {
                   if (document.querySelector('#workskin, #chapters')) return false;
                   const title = document.title.toLowerCase();
@@ -120,12 +127,12 @@ def run(identifier):
                     /(?:ao3|the archive|archive of our own) (?:is )?(?:temporarily |currently )?down for (?:scheduled )?maintenance/.test(text);
                 }'''):
                     raise Maintenance()
-                if response and response.status == 429:
-                    raise RateLimited(response.headers.get('retry-after', ''), stage)
-                if response and response.status in {401, 404}:
-                    raise BrowserFailure(f'http_{response.status}', stage)
-                if response and response.status == 403:
-                    if response.headers.get('cf-mitigated') != 'challenge':
+                if status == 429:
+                    raise RateLimited(guard.retry_after or (response.headers.get('retry-after', '') if response else ''), stage)
+                if status in {401, 404}:
+                    raise BrowserFailure(f'http_{status}', stage)
+                if status == 403:
+                    if not guard.challenged:
                         raise BrowserFailure('http_403', stage)
                     navigation_failure = 'browser_challenge'
             except Error as error:
@@ -195,14 +202,16 @@ if __name__ == '__main__':
     identifier = sys.argv[1] if len(sys.argv) == 2 else ''
     if identifier != 'status' and not re.fullmatch(r'[1-9][0-9]{0,15}', identifier):
         raise SystemExit(2)
+    events = []
     try:
-        bundle = run(identifier)
+        bundle = run(identifier, events)
     except Maintenance:
         bundle = {'work_id': identifier, 'maintenance': True}
     except RateLimited as error:
         bundle = {'work_id': identifier, 'rate_limited': True, 'retry_after': error.retry_after, 'stage': error.stage}
     except BrowserFailure as error:
         bundle = {'work_id': identifier, 'error': error.reason, 'stage': error.stage}
+    bundle['cloudflare'] = events
     result = json.dumps(bundle, ensure_ascii=False).encode('utf-8')
     if len(result) > MAX_BYTES:
         raise SystemExit(3)

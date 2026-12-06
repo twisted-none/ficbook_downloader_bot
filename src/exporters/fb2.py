@@ -54,6 +54,9 @@ def build_fb2(story: Story) -> bytes:
   <document-info><author><nickname>ficbook_bot</nickname></author><id>{uuid5(NAMESPACE_URL, story.source_url)}</id>
   <program-used>ficbook_bot</program-used><src-url>{escape(story.source_url)}</src-url></document-info>{custom_pages}</description>
   <body>{frontmatter}{chapters}</body>{notes_body}{binary}</FictionBook>"""
+    # Keep supplementary characters out of the UTF-8 byte stream for FB2 readers
+    # that misdecode four-byte UTF-8. XML readers recover the original code points.
+    fb2 = re.sub(r'[\U00010000-\U0010FFFF]', lambda match: f'&#x{ord(match[0]):X};', fb2)
     return fb2.encode("utf-8")
 
 

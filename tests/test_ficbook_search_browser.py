@@ -138,6 +138,7 @@ class SearchNavigationTests(unittest.TestCase):
                      Camoufox=Mock(return_value=manager), DefaultAddons=[], allowed_url=lambda url, hosts: True,
                      SELECTOR='a', require_https_url=lambda url, hosts: urlsplit(url), HOSTS=FICBOOK_HOSTS,
                      SEARCH_RESOURCE_HOSTS=FICBOOK_HOSTS, re=re, BrowserError=BrowserError, URLError=URLError)
+        scope['CloudflareGuard'] = Mock(return_value=SimpleNamespace(wait=lambda stage: True, active=lambda: False))
         exec(compile(ast.Module(body=[run], type_ignores=[]), 'browser-test', 'exec'), scope)
         result = scope['run'](URL)
         self.assertEqual(len(result['items']), 1)

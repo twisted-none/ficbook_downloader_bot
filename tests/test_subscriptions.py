@@ -23,6 +23,7 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.paid = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'paid')
         self.manage = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'manage')
         self.subscribe = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'subscribe')
+        self.trial = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == 'activate_trial')
         self.donate = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'donate')
         self.help = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'subscription_help')
         self.stats = next(h.callback for h in router.message.handlers if h.callback.__name__ == 'subscription_stats')
@@ -40,6 +41,55 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
                       message.answer.await_args.args[0])
         self.assertIn('написать мне об этом (<a href="https://t.me/twistednone">@twistednone</a>)',
                       message.answer.await_args.args[0])
+
+    async def test_paid_user_can_claim_trial_and_status_shows_the_added_week(self):
+        user_id = 20123
+        paid_until = datetime.now(timezone.utc) + timedelta(days=12)
+        periods = dict(paid_until=paid_until, granted_until=None, permanent=False, trial_used=False)
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=user_id), chat=SimpleNamespace(id=user_id),
+                              answer=AsyncMock(), edit_text=AsyncMock())
+        self.store.subscriptions.access_periods.return_value = periods
+        await self.subscribe(msg, self.store)
+        rows = msg.answer.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertIn('subscription:trial', [button.callback_data for row in rows for button in row])
+        msg.answer.reset_mock()
+        cb = SimpleNamespace(message=msg, from_user=msg.from_user, answer=AsyncMock())
+        self.store.subscriptions.activate_trial.side_effect = [True, False]
+        periods.update(trial_used=True, trial_starts_at=paid_until, trial_until=paid_until + timedelta(days=7))
+        await self.trial(cb, self.store)
+        await self.trial(cb, self.store)
+        self.assertEqual(msg.answer.await_count, 1)
+        keyboard = msg.answer.await_args.kwargs['reply_markup']
+        self.assertIn(SEARCH_BUTTON, [button.text for row in keyboard.keyboard for button in row])
+        rows = msg.edit_text.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertNotIn('subscription:trial', [button.callback_data for row in rows for button in row])
+        self.assertIn('Пробная неделя начнётся', msg.edit_text.await_args.args[0])
+        self.assertIn('Дней до окончания доступа — 19.', msg.edit_text.await_args.args[0])
+
+    async def test_start_offers_trial_in_private_only_when_available(self):
+        user_id = 20124
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=user_id),
+                              chat=SimpleNamespace(id=user_id, type='private'), answer=AsyncMock())
+        self.store.subscriptions.active.return_value = False
+        periods = dict(permanent=False, trial_used=False)
+        self.store.subscriptions.access_periods.return_value = periods
+
+        with patch.object(app, '_record_user', new_callable=AsyncMock):
+            await app.on_start(msg, self.store, None)
+            self.assertEqual(msg.answer.await_count, 2)
+            trial_keyboard = msg.answer.await_args.kwargs['reply_markup']
+            self.assertEqual(trial_keyboard.inline_keyboard[0][0].callback_data, 'subscription:trial')
+
+            periods['trial_used'] = True
+            msg.answer.reset_mock()
+            await app.on_start(msg, self.store, None)
+            self.assertEqual(msg.answer.await_count, 1)
+
+            periods['trial_used'] = False
+            msg.chat.type = 'group'
+            msg.answer.reset_mock()
+            await app.on_start(msg, self.store, None)
+            self.assertEqual(msg.answer.await_count, 1)
 
     async def test_subscribe_shows_effective_access_period_at_the_bottom(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=123), answer=AsyncMock())
@@ -276,10 +326,13 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('/revoke 123456789', help_text)
         self.assertIn('/substats', help_text)
 
-        self.store.subscriptions.active_counts.return_value = {'paid': 4, 'granted': 2, 'total': 5}
+        self.store.subscriptions.active_counts.return_value = {
+            'paid': 4, 'granted': 2, 'total': 5, 'trial_active': 1, 'trial_total': 3,
+        }
         await self.stats(message, self.store, 1)
         self.store.subscriptions.active_counts.assert_called_once_with()
         stats_text = message.answer.await_args.args[0]
         self.assertIn('Stars — 4', stats_text)
         self.assertIn('вручную — 2', stats_text)
+        self.assertIn('Пробные подписки — 1 активных, всего выдано 3', stats_text)
         self.assertIn('активным доступом — 5', stats_text)
