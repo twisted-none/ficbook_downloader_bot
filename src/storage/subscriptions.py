@@ -34,9 +34,8 @@ class Subscriptions:
         with self.connect() as db, db.transaction():
             self._lock_access(db, user_id)
             created = db.execute("""INSERT INTO bot_subscription_trials (user_id, starts_at)
-                SELECT %s, now() WHERE NOT EXISTS (
-                    SELECT 1 FROM bot_subscription_grants WHERE user_id = %s AND expires_at IS NULL)
-                ON CONFLICT (user_id) DO NOTHING RETURNING user_id""", (user_id, user_id)).fetchone()
+                VALUES (%s, now())
+                ON CONFLICT (user_id) DO NOTHING RETURNING user_id""", (user_id,)).fetchone()
             if created:
                 self._schedule_trial(db, user_id)
             return created is not None
@@ -120,6 +119,7 @@ class Subscriptions:
                 (SELECT CASE WHEN NOT refunded THEN renewal_enabled END FROM bot_subscription_payments
                  WHERE user_id = %s AND is_first ORDER BY expires_at DESC LIMIT 1) AS renewal_enabled,
                 trial.user_id IS NOT NULL AS trial_used, trial.starts_at AS trial_starts_at,
+                trial.user_id IS NOT NULL AND trial.starts_at IS NULL AS trial_saved,
                 trial.starts_at + trial.duration AS trial_until
                 FROM (SELECT %s::bigint AS user_id) AS account
                 LEFT JOIN bot_subscription_trials AS trial USING (user_id)""",

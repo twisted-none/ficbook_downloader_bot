@@ -55,7 +55,7 @@ def _renewal_button():
 
 
 def trial_button(periods):
-    if periods.get('trial_used') is False and not periods['permanent']:
+    if periods.get('trial_used') is False:
         return InlineKeyboardButton(text=TRIAL_BUTTON_TEXT, callback_data='subscription:trial')
     return None
 
@@ -108,7 +108,9 @@ def register_subscription_handlers(router):
             rows.append([InlineKeyboardButton(text='Оформить за 50 ⭐', callback_data='subscription:buy')])
         if button := trial_button(periods):
             rows.append([button])
-        if trial_until and trial_until > now:
+        if periods.get('trial_saved'):
+            text += '\n\nБесплатные дни сохранены. Если бессрочный доступ будет снят, они начнутся автоматически.'
+        elif trial_until and trial_until > now:
             if trial_starts_at > now:
                 text += f'\n\nПробная неделя начнётся {trial_starts_at.astimezone(timezone.utc):%d.%m.%Y в %H:%M} (UTC).'
                 if paid_until:

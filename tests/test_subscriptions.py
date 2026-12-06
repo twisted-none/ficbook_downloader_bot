@@ -70,8 +70,8 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         user_id = 20124
         msg = SimpleNamespace(from_user=SimpleNamespace(id=user_id),
                               chat=SimpleNamespace(id=user_id, type='private'), answer=AsyncMock())
-        self.store.subscriptions.active.return_value = False
-        periods = dict(permanent=False, trial_used=False)
+        self.store.subscriptions.active.return_value = True
+        periods = dict(permanent=True, trial_used=False)
         self.store.subscriptions.access_periods.return_value = periods
 
         with patch.object(app, '_record_user', new_callable=AsyncMock):
@@ -90,6 +90,26 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
             msg.answer.reset_mock()
             await app.on_start(msg, self.store, None)
             self.assertEqual(msg.answer.await_count, 1)
+
+    async def test_permanent_user_can_claim_and_keep_trial_days(self):
+        user_id = 20125
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=user_id), chat=SimpleNamespace(id=user_id),
+                              answer=AsyncMock(), edit_text=AsyncMock())
+        periods = dict(paid_until=None, granted_until=None, permanent=True, trial_used=False)
+        self.store.subscriptions.access_periods.return_value = periods
+        await self.subscribe(msg, self.store)
+        rows = msg.answer.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertIn('subscription:trial', [button.callback_data for row in rows for button in row])
+
+        self.store.subscriptions.activate_trial.return_value = True
+        periods.update(trial_used=True, trial_saved=True)
+        await self.trial(SimpleNamespace(message=msg, from_user=msg.from_user, answer=AsyncMock()), self.store)
+        self.store.subscriptions.activate_trial.assert_called_once_with(user_id)
+        text = msg.edit_text.await_args.args[0]
+        self.assertIn('Бесплатные дни сохранены.', text)
+        self.assertIn('Доступ к подписке бессрочный.', text)
+        rows = msg.edit_text.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertNotIn('subscription:trial', [button.callback_data for row in rows for button in row])
 
     async def test_subscribe_shows_effective_access_period_at_the_bottom(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=123), answer=AsyncMock())
