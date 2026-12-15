@@ -33,6 +33,10 @@ class LitnetError(Exception):
         self.user_message = user_message or message
 
 
+class LitnetNotFoundError(LitnetError):
+    pass
+
+
 class LitnetLoginError(LitnetError):
     def __init__(self, message: str, *, user_message: str | None = None) -> None:
         super().__init__(
@@ -81,8 +85,8 @@ class LitnetClient:
         chapter_numbers: set[int] | frozenset[int] | None = None,
     ) -> Story:
         with self._lock:
-            reader = self._soup(url)
             book = self._soup(url.replace("/reader/", "/book/"))
+            reader = self._soup(url)
             self._ensure_free_book(book)
             try:
                 chapters = self._chapters(reader)
@@ -113,8 +117,8 @@ class LitnetClient:
     @bounded_operation
     def preview(self, url: str) -> StoryPreview:
         with self._lock:
-            reader = self._soup(url)
             book = self._soup(url.replace("/reader/", "/book/"))
+            reader = self._soup(url)
             self._ensure_free_book(book)
             try:
                 chapters = self._chapters(reader)
@@ -323,6 +327,9 @@ class LitnetClient:
         except UnsafeRequestError:
             raise LitnetError("Не удалось безопасно подключиться к Litnet. Проверь настройки сети и прокси.") from None
         except HTTPError as exc:
+            exc.close()
+            if exc.code == 404 and data is None and '/book/' in url and '?' not in url and exc.url == url:
+                raise LitnetNotFoundError("Такой книги не существует. Возможно, она была удалена автором.") from exc
             if exc.code == 429:
                 raise LitnetRateLimitError("Litnet временно ограничил запросы.") from exc
             if exc.code in {401, 403}:

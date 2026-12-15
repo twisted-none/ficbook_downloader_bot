@@ -4,6 +4,7 @@ import socket
 import ssl
 import re
 import logging
+from http.client import RemoteDisconnected
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -59,8 +60,21 @@ def _browser_failure(error: Exception) -> bool:
     ))
 
 
+AO3_RESPONSE_SECONDS = 60
+
+
 class AO3HTTPResponse(DeadlineHTTPResponse):
-    max_response_seconds = 20
+    max_response_seconds = AO3_RESPONSE_SECONDS
+
+    def begin(self):
+        try:
+            return super().begin()
+        except (RemoteDisconnected, OSError) as exc:
+            if self._deadline_expired or isinstance(exc, TimeoutError):
+                logger.warning('ao3_local_timeout stage=headers')
+                raise TimeoutError('AO3 header timeout') from exc
+            logger.warning('ao3_connection_closed stage=headers reason=%s', type(exc).__name__)
+            raise
 
 
 class PublicAO3Connection(HTTPSConnection):
@@ -116,7 +130,12 @@ class _DecodedBody:
 
     def read1(self, amount):
         # urllib3 2.8 + Brotli 1.2 cap decoder output at `amount`, even for a bomb.
-        chunk = self.raw.read1(amount, decode_content=True)
+        try:
+            chunk = self.raw.read1(amount, decode_content=True)
+        finally:
+            if self._deadline_expired is True:
+                logger.warning('ao3_local_timeout stage=body')
+                raise TimeoutError('AO3 response timeout')
         if self.raw.tell() > current_limits().max_response_bytes:
             raise ResponseLimitError('Сжатый ответ AO3 превышает безопасный размер.')
         return chunk
@@ -161,7 +180,8 @@ class AO3Session(requests.Session):
             raise UnsafeRequestError('Configured proxy cannot be used with pinned AO3 connections')
         timeout = kwargs.get('timeout', 60)
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
-        kwargs['timeout'] = (request_timeout(min(connect or 8, 8)), request_timeout(min(read or 20, 20)))
+        kwargs['timeout'] = (request_timeout(min(connect or 8, 8)),
+                             request_timeout(min(read or AO3_RESPONSE_SECONDS, AO3_RESPONSE_SECONDS)))
         return super().send(request, **kwargs)
 
     def get_redirect_target(self, response):

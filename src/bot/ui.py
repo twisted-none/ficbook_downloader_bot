@@ -266,7 +266,17 @@ def queue_status(
     ficbook_unavailable: bool = False,
     ao3_maintenance: bool = False,
     ao3_rate_limited: bool = False,
+    ranobelib_blocked: bool = False,
+    ranobelib_api_down: bool = False,
 ) -> str:
+    if ranobelib_blocked:
+        return progress_text('\n'.join([
+            f'Место в очереди: {position}.',
+            ('Сервис RanobeLIB временно недоступен.' if ranobelib_api_down
+             else 'RanobeLIB временно ограничил доступ.') + ' Проверяю доступность каждые 15 минут.',
+            'Когда доступ восстановится, загрузка продолжится автоматически.',
+            '', f'Форматы: {format_list(formats)}.',
+        ]), 0)
     if ao3_rate_limited:
         return progress_text('\n'.join([
             f'Место в очереди: {position}.',

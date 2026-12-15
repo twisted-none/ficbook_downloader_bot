@@ -34,7 +34,7 @@ class AO3RequestsTransportTests(unittest.TestCase):
         self.addCleanup(session.close)
         with patch('requests.sessions.Session.send') as send:
             session.send(requests.Request('GET', URL).prepare(), timeout=60)
-        self.assertEqual(send.call_args.kwargs['timeout'], (8, 20))
+        self.assertEqual(send.call_args.kwargs['timeout'], (8, 60))
 
     def test_session_only_advertises_bounded_supported_decoders(self):
         from src.sources.ao3_http import AO3Session

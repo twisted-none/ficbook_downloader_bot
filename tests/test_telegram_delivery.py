@@ -36,6 +36,8 @@ class TelegramDeliveryTests(unittest.IsolatedAsyncioTestCase):
         client = FastClient()
         client.download = Mock(wraps=client.download)
         queues = DownloadQueuePool()
+        # This stress test exercises Telegram throttling with an in-memory source.
+        queues.ao3_download_interval = 0
 
         async def handle(message):
             async def handler(event, data):

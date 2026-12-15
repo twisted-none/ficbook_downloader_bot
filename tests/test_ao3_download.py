@@ -73,6 +73,16 @@ class AO3DownloadTests(unittest.TestCase):
         self.assertIn('Second text', story.chapters[0].html)
         self.assertNotIn('First text', story.chapters[0].html)
 
+    def test_incomplete_full_work_reuses_export_link_without_index(self):
+        client, adapter = self.setup_client()
+        adapter.get_request_redirected.return_value = (PAGE.replace('Second text', '') + MENU, WORK_URL)
+        adapter.get_request.side_effect = [export_html(2)]
+        story = client.download(WORK_URL)
+        self.assertEqual(len(story.chapters), 2)
+        self.assertIn('Body 2', story.chapters[1].html)
+        adapter.get_request.assert_called_once_with(DOWNLOAD_URL, usecache=False)
+        client._get_story_metadata.assert_not_called()
+
     def test_initial_full_page_rate_limit_does_not_run_another_transport(self):
         with patch('fanficfare.fetchers.RequestsFetcher.request',
                    side_effect=AO3RateLimitError({'Retry-After': '720'})) as request, \

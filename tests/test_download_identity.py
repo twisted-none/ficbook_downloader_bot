@@ -223,6 +223,22 @@ class IdentityFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Book &lt;&amp;&gt;', final)
         self.assertEqual(message.documents[0]['caption'], 'Book &lt;&amp;&gt; (TXT)')
 
+    async def test_overlapping_public_ao3_jobs_fetch_once_and_deliver_separately(self):
+        queues = DownloadQueuePool()
+        client = FicbookClient()
+        url = 'https://archiveofourown.org/works/123'
+        client.download = Mock(return_value=Story('Title', 'Author', url))
+        first, second = IncomingMessage(), IncomingMessage()
+        second.from_user.id = 2
+        await asyncio.wait_for(asyncio.gather(*(
+            app._process_download(message, client, None, None, object(), queues,
+                                  url, ('txt',), frozenset())
+            for message in (first, second)
+        )), timeout=4)
+        client.download.assert_called_once()
+        self.assertFalse(queues._ao3_pending)
+        self.assertEqual([len(m.documents) for m in (first, second)], [1, 1])
+
     async def test_parallel_and_collection_works_have_their_own_titles(self):
         def download(url, progress, **kwargs):
             title = 'Book ' + url.rsplit('/', 1)[-1]

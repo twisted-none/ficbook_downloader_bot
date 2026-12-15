@@ -113,7 +113,10 @@ def run(identifier, events=None):
             navigation_failure = None
             page_status = 0
             try:
-                response = page.goto(url, wait_until='domcontentloaded', timeout=25000)
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise BrowserFailure('navigation_timeout', stage)
+                response = page.goto(url, wait_until='domcontentloaded', timeout=min(60000, remaining_ms))
                 if not guard.wait(stage, complete=lambda: bool(downloads)):
                     raise BrowserFailure('browser_challenge', stage)
                 status = guard.status or (response.status if response else 0)
@@ -161,13 +164,16 @@ def run(identifier, events=None):
         document = work_document(page)
         if document and complete(page):
             return {'work_id': identifier, 'page': document, 'download': ''}
-        # Open the ordinary work first, preserving this anonymous browser session for Download.
-        navigate(origin + '?view_adult=true', 'work_page')
-        try:
-            page.locator('#workskin h2.title').wait_for(timeout=12000)
-        except BrowserTimeout:
-            raise BrowserFailure(navigation_failure or 'work_page_incomplete', 'work_page') from None
-        document = work_document(page)
+        # Reuse the public work metadata for the HTML export, even if the text is incomplete.
+        if not document or not page.locator('dd.chapters').count():
+            navigate(origin + '?view_adult=true', 'work_page')
+            try:
+                page.locator('#workskin h2.title').wait_for(timeout=12000)
+            except BrowserTimeout:
+                raise BrowserFailure(navigation_failure or 'work_page_incomplete', 'work_page') from None
+            document = work_document(page)
+            if document and complete(page):
+                return {'work_id': identifier, 'page': document, 'download': ''}
         # No work metadata means login/private/mystery/challenge, never a reason to request a file.
         if not document or not page.locator('dd.chapters').count():
             raise BrowserFailure('missing_work_metadata', 'work_page')
@@ -178,7 +184,6 @@ def run(identifier, events=None):
         if target is None:
             # Official routes identify a work by ID; the filename is cosmetic.
             target = f'https://archiveofourown.org/downloads/{identifier}/work.html'
-        navigate(origin + '/navigate?view_adult=true', 'chapter_index')
         navigate(target, 'html_export')
         if not downloads:
             # Some responses are inline HTML, rather than attachments.

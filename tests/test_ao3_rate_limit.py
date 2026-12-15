@@ -221,6 +221,7 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
     async def test_download_waits_and_delivers_selected_formats_without_alert(self):
         from tests.test_download_status_flow import IncomingMessage, NoopAction
         queues = DownloadQueuePool()
+        queues.ao3_download_interval = 0.001
         client = SimpleNamespace(download=Mock(side_effect=[
             FicbookRateLimitError('Limited', retry_after=1), Story('Book', 'Writer', URL),
         ]))

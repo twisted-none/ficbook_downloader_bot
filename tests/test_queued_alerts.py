@@ -134,6 +134,20 @@ class QueuedAlertTests(unittest.IsolatedAsyncioTestCase):
         self.notice.assert_not_awaited()
         self.assertEqual(self.claim.request.sent_formats, ('epub', 'fb2'))
 
+    async def test_confirmed_missing_work_notifies_only_original_chat(self):
+        from src.sources.ficbook import MissingWorkError
+        await self.click()
+        [entry] = self.saved.entries.values()
+        async def download(message, request, delivery):
+            delivery.error = MissingWorkError('Такой книги не существует.')
+        self.download.side_effect = download
+        self.assertTrue(await self.process(entry))
+        self.assertFalse(self.saved.entries)
+        self.notice.assert_awaited_once()
+        self.assertEqual(self.notice.await_args.kwargs['chat_id'], self.retry.chat_id)
+        self.assertIn('Такой книги не существует.', self.notice.await_args.kwargs['text'])
+        self.store.replace_message.assert_not_called()
+
     async def test_failure_returns_new_alert_with_same_retry_token(self):
         await self.click()
         [entry] = self.saved.entries.values()

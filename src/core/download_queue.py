@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from math import ceil
 from time import monotonic
@@ -13,6 +14,7 @@ from threading import Lock
 from typing import Any, TypeVar
 
 from src.core.site_recovery import SiteRecovery
+from src.core.models import Story
 from src.sources.ao3_status import AO3RateLimitError
 from src.sources.registry import site_key
 from src.storage.download_jobs import DownloadJobs
@@ -383,6 +385,16 @@ class DownloadQueue:
                 and ticket is not None and ticket.token is token)
 
 
+@dataclass
+class SharedWork:
+    users: int = 0
+    story: Story | None = None
+
+    def publish(self, story: Story) -> None:
+        # Another request can arrive while the first user is still receiving files.
+        self.story = deepcopy(story)
+
+
 class DownloadQueuePool:
     def __init__(
         self,
@@ -415,9 +427,29 @@ class DownloadQueuePool:
         self._unavailable_sites: set[str] = set()
         self.ao3_recovery = SiteRecovery(interval=300)
         self.ao3_request_lock = asyncio.Lock()
+        self.ranobelib_request_lock = asyncio.Lock()
+        self.ranobelib_retry_at = 0.0
+        self.ranobelib_api_down = False
+        self.ao3_next_download = 0.0
+        self.ao3_download_interval = 60.0
+        self.outage_started: dict[str, float] = {}
+        self.outage_reported: set[str] = set()
+        self._ao3_pending: dict[tuple, SharedWork] = {}
         self.ao3_retry_at = 0.0
         self._ao3_fallback_cooldown = AO3_INITIAL_COOLDOWN
         self.saved_jobs: DownloadJobs | None = None
+
+    def join_work(self, key: tuple) -> SharedWork:
+        # AO3 runs one download at a time. Share only overlapping jobs.
+        group = self._ao3_pending.setdefault(key, SharedWork())
+        group.users += 1
+        return group
+
+    def leave_work(self, key: tuple, group: SharedWork) -> None:
+        group.users -= 1
+        if not group.users or group.story is not None:
+            if self._ao3_pending.get(key) is group:
+                self._ao3_pending.pop(key)
 
     async def counts_by_site(self) -> dict[str, tuple[int, int]]:
         groups = {'ficbook.net': self._ficbook_queues,
@@ -523,6 +555,8 @@ class DownloadQueuePool:
             self._unavailable_sites.discard(key)
 
     def is_site_unavailable(self, key: str) -> bool:
+        if key == 'ranobelib.me' and self.ranobelib_retry_at > monotonic():
+            return True
         with self._site_state_lock:
             return key in self._unavailable_sites
 

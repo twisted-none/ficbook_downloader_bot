@@ -127,6 +127,12 @@ class AO3ChallengeEntryTests(unittest.TestCase):
                          Path=Path, MAX_BYTES=10000)
             exec(compile(ast.Module(body=nodes, type_ignores=[]), 'ao3-browser-test', 'exec'), scope)
             result = scope['run']('123')
+            self.assertEqual([call.args[0] for call in guard.wait.call_args_list],
+                             ['full_work', 'html_export'])
+            guard.wait.reset_mock()
+            scope['work_document'].side_effect = ['', '<main>Work</main>']
+            fallback = scope['run']('123')
+            self.assertEqual(fallback, result)
         self.assertEqual(result['download'], '<html>Complete work</html>')
         self.assertEqual([call.args[0] for call in guard.wait.call_args_list],
-                         ['full_work', 'work_page', 'chapter_index', 'html_export'])
+                         ['full_work', 'work_page', 'html_export'])

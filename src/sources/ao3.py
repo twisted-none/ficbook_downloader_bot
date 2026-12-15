@@ -37,7 +37,7 @@ def require_available_work(html: bytes) -> None:
             )
 
 
-def _download_link(page: str, work_url: str) -> str | None:
+def download_link(page: str, work_url: str) -> str | None:
     work = re.search(r'/works/(\d+)', work_url)
     if not work:
         return None
@@ -131,7 +131,7 @@ def download_html_chapters(
     except Exception as exc:
         logger.info('AO3 download menu unavailable (%s); using chapter loader', type(exc).__name__)
         return None
-    link = _download_link(page, work_url)
+    link = download_link(page, work_url)
     if link is None:
         logger.info('AO3 has no supported HTML download link; using chapter loader')
         return None

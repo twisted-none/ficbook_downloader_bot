@@ -35,6 +35,10 @@ class BrowserDownloadError(Exception):
     pass
 
 
+class BrowserTransientError(BrowserDownloadError):
+    pass
+
+
 def work_id(url: str) -> str:
     parts = require_https_url(url.split('#', 1)[0], HOSTS)
     match = re.fullmatch(r'/works/([1-9][0-9]{0,15})(?:/chapters/[1-9][0-9]*)?/?', parts.path)
@@ -111,8 +115,7 @@ def fetch_bundle(url: str) -> dict:
         limited = (AO3RateLimitError(headers, stage=headers.get('X-AO3-Stage'), transport='camoufox')
                    if status == 429 else None)
         try:
-            if status == 502:
-                _log_browser_failure(error)
+            reason = _log_browser_failure(error) if status == 502 else None
         finally:
             error.close()
         if limited is not None:
@@ -120,7 +123,9 @@ def fetch_bundle(url: str) -> dict:
         if status == 409:
             raise AO3MaintenanceError('AO3 сейчас на техническом обслуживании.') from None
         if status == 503:
-            raise BrowserDownloadError('Резервный загрузчик AO3 занят. Попробуй немного позже.') from None
+            raise BrowserTransientError('Резервный загрузчик AO3 занят. Попробуй немного позже.') from None
+        if reason in ('navigation_timeout', 'navigation_error', 'work_page_incomplete', 'worker_exit', 'timeout'):
+            raise BrowserTransientError('AO3 не отдал полную страницу работы. Попробуй позже.') from None
         raise BrowserDownloadError('AO3 не отдал работу через резервный загрузчик. Попробуй позже.') from None
     if (not isinstance(data, dict) or data.get('work_id') != work_id(url)
             or not isinstance(data.get('page'), str) or not isinstance(data.get('download'), str)):
@@ -129,7 +134,7 @@ def fetch_bundle(url: str) -> dict:
     return data
 
 
-def _log_browser_failure(response) -> None:
+def _log_browser_failure(response) -> str | None:
     try:
         data = json.loads(read_bounded(response, max_bytes=4096))
     except (ValueError, OSError, ResourceLimitError):
@@ -140,6 +145,7 @@ def _log_browser_failure(response) -> None:
     logger.warning('ao3_browser_failure reason=%s stage=%s',
                    reason if reason in BROWSER_FAILURE_REASONS else 'unknown',
                    stage if stage in AO3_REQUEST_STAGES else 'unknown')
+    return reason if reason in BROWSER_FAILURE_REASONS else None
 
 
 def _clean(fragment: str, origin: str) -> str:

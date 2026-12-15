@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import json
 from contextlib import nullcontext
 from collections.abc import Awaitable, Callable
@@ -116,6 +117,8 @@ from src.sources.ficbook import (
     FicbookNotFoundError,
     FicbookPaidContentError,
     FicbookRateLimitError,
+    RanobelibSiteUnavailableError,
+    RanobelibApiError,
     FicbookSiteStatus,
     FicbookSiteUnavailableError,
     AO3SiteUnavailableError,
@@ -598,6 +601,15 @@ async def on_queue_command(
     for key in dict.fromkeys(site_key('https://' + host) for host in SUPPORTED_HOST_MARKERS):
         active, waiting = counts.get(key, (0, 0))
         outage = ' · техработы' if key in deferred_sites or download_queues.is_site_unavailable(key) else ''
+        if key == 'ranobelib.me' and download_queues.ranobelib_retry_at > monotonic():
+            outage = (' · API недоступен' if download_queues.ranobelib_api_down
+                      else ' · ограничение доступа RanobeLIB')
+            if not (saved and saved.paused):
+                outage += f' · следующая попытка примерно через {ceil((download_queues.ranobelib_retry_at - monotonic()) / 60)} мин.'
+        if key == 'archiveofourown.org' and waiting and not (saved and saved.paused):
+            interval = download_queues.ao3_next_download - monotonic()
+            if interval > 0 and not outage:
+                outage = f' · интервал между загрузками, осталось {ceil(interval)} сек.'
         if key == 'archiveofourown.org' and ao3_retry_in > 0:
             outage = ' · пауза после ограничения запросов'
             if waiting and not (saved and saved.paused):
@@ -1341,7 +1353,11 @@ async def _prepare_chapter_prompt(
                     async def fetch_preview():
                         return await run_worker(ficbook_client.preview, url, progress.from_thread)
                     if site_key(url) == 'archiveofourown.org':
-                        return await _run_ao3_request(queues, fetch_preview, progress, formats)
+                        return await _run_site_request(queues, fetch_preview, progress, formats, ao3=True,
+                                                       notify=(alert_bot or message.bot, admin_chat_id))
+                    if site_key(url) == 'ranobelib.me':
+                        return await _run_site_request(queues, fetch_preview, progress, formats, ao3=False,
+                                                       notify=(alert_bot or message.bot, admin_chat_id))
                     return await fetch_preview()
                 except AO3SiteUnavailableError:
                     queues.mark_site_unavailable('archiveofourown.org')
@@ -1994,7 +2010,17 @@ async def _process_download_impl(
         else:
             await _replace_status_with_notice(message, status, admin_chat_id, text)
 
+    shared = None
     try:
+        if assignment.key == 'archiveofourown.org' and isinstance(ficbook_client, FicbookClient):
+            accounts = ficbook_client.site_accounts.get(assignment.key, ())
+            # Never share a signed-in result across Telegram users or rotating accounts.
+            if len(accounts) <= 1:
+                scope = ((message.chat.id, message.from_user.id if message.from_user else id(message))
+                         if any(a.login or a.password for a in accounts) else None)
+                share_key = (id(ficbook_client), scope, normalize_url(url),
+                             None if chapter_numbers is None else frozenset(chapter_numbers))
+                shared = download_queues.join_work(share_key)
         download_id = await _start_download(analytics_store, message, url)
         attempted_slots: set[int] = set()
         failover = False
@@ -2021,6 +2047,9 @@ async def _process_download_impl(
                                      and download_queues.is_site_unavailable(current.key)),
                     ao3_rate_limited=(current.key == 'archiveofourown.org'
                                       and download_queues.ao3_retry_at > monotonic()),
+                    ranobelib_blocked=(current.key == 'ranobelib.me'
+                                       and download_queues.is_site_unavailable(current.key)),
+                    ranobelib_api_down=(current.key == 'ranobelib.me' and download_queues.ranobelib_api_down),
                 )
                 text = progress_state.with_identity(text)
                 if status is None or progress is None:
@@ -2083,9 +2112,19 @@ async def _process_download_impl(
                                     ficbook_client.download, url, reporter,
                                     chapter_numbers=chapter_numbers, account=current.account,
                                 )
-                            story = (await _run_ao3_request(
-                                download_queues, fetch_story, active_progress, formats, state=progress_state,
-                            ) if current.key == 'archiveofourown.org' else await fetch_story())
+                            if shared is not None and shared.story is not None:
+                                story = deepcopy(shared.story)
+                                validate_story(story)
+                            elif current.key in ('archiveofourown.org', 'ranobelib.me'):
+                                story = await _run_site_request(
+                                    download_queues, fetch_story, active_progress, formats,
+                                    state=progress_state, ao3=current.key == 'archiveofourown.org',
+                                    notify=(alert_bot or message.bot, admin_chat_id),
+                                )
+                                if shared is not None:
+                                    shared.publish(story)
+                            else:
+                                story = await fetch_story()
                     except AO3SiteUnavailableError:
                         if current.key != 'archiveofourown.org':
                             raise
@@ -2280,6 +2319,8 @@ async def _process_download_impl(
                                 opening_page=opening_page)
         await report_failure(_developer_error_text(), as_error=True, error=exc)
     finally:
+        if shared is not None:
+            download_queues.leave_work(share_key, shared)
         if progress is not None:
             await progress.close()
         if site_key(url) == 'archiveofourown.org':
@@ -2381,38 +2422,128 @@ async def _site_wait(operation: Awaitable[None]) -> None:
 
 
 async def _run_ao3_request(queues, operation, progress, formats, *, state=None):
-    waiting = _queue_status(formats, 1, 0, ao3_rate_limited=True)
+    return await _run_site_request(queues, operation, progress, formats, state=state, ao3=True)
+
+
+async def _report_site_delay(queues, site, notify):
+    now = monotonic()
+    elapsed = now - queues.outage_started.setdefault(site, now)
+    if elapsed >= 21600 and site not in queues.outage_reported and notify and notify[1]:
+        sender, admin = notify
+        reason = ('HTTP 429' if site == 'AO3' else
+                  'API недоступен' if queues.ranobelib_api_down else 'ограничение доступа с IP сервера')
+        try:
+            await sender.send_message(admin, f'{site} · загрузки приостановлены более 6 часов. '
+                                      f'Причина — {reason}. Заявки в очереди. Подробности в /queue.')
+        except Exception as exc:
+            logger.warning('site_delay_notice_failed site=%s error=%s', site, type(exc).__name__)
+        else:
+            queues.outage_reported.add(site)
+    return elapsed
+
+
+async def _run_site_request(queues, operation, progress, formats, *, ao3, state=None, notify=None):
+    from src.sources.ao3_browser import BrowserTransientError
+    from src.sources.ao3_http import is_transient_ao3_error
+
+    lock = queues.ao3_request_lock if ao3 else queues.ranobelib_request_lock
+    site = 'AO3' if ao3 else 'RanobeLIB'
+
+    def waiting_text():
+        return _queue_status(formats, 1, 0, ao3_rate_limited=ao3, ranobelib_blocked=not ao3,
+                             ranobelib_api_down=not ao3 and queues.ranobelib_api_down)
+
+    async def show_wait(text):
+        await progress.start_phase(state.with_identity(text) if state else text, thread_updates=False)
+
+    retries = iter((60, 300))
+    acquired = False
+
+    def remaining():
+        return (queues.ao3_retry_at if ao3 else queues.ranobelib_retry_at) - monotonic()
 
     async def wait_turn():
+        nonlocal acquired
+        shown = False
         while True:
-            if queues.ao3_retry_at > monotonic():
-                await progress.start_phase(state.with_identity(waiting) if state else waiting, thread_updates=False)
+            if remaining() > 0 and not shown:
+                await show_wait(waiting_text())
+                shown = True
             try:
-                await asyncio.wait_for(queues.ao3_request_lock.acquire(), timeout=5)
+                acquired = await asyncio.wait_for(lock.acquire(), timeout=5)
                 return
             except TimeoutError:
                 continue
 
-    with suspend_deadline():
-        await _site_wait(wait_turn())
     try:
+        with suspend_deadline():
+            await _site_wait(wait_turn())
         while True:
-            delay = queues.ao3_retry_at - monotonic()
-            if delay > 0:
-                await progress.start_phase(state.with_identity(waiting) if state else waiting, thread_updates=False)
+            while remaining() > 0:
+                elapsed = await _report_site_delay(queues, site, notify)
+                delay = remaining()
+                if delay <= 0:
+                    break
+                await show_wait(waiting_text() + f'\nСледующая проверка через {ceil(delay / 60)} мин.'
+                                + (f'\nПлощадка недоступна уже {int(elapsed // 3600)} ч. Заявка сохранена.'
+                                   if elapsed >= 3600 else ''))
+                # Long Retry-After values still need a status update without touching the site.
+                for threshold in (3600, 21600):
+                    if elapsed < threshold:
+                        delay = min(delay, threshold - elapsed)
+                        break
                 with suspend_deadline():
                     await _site_wait(asyncio.sleep(delay))
+            if ao3 and state is not None:
+                interval = queues.ao3_next_download - monotonic()
+                if interval > 0:
+                    await show_wait(f'Соблюдаю интервал между загрузками AO3. Осталось {ceil(interval)} сек.')
+                    with suspend_deadline():
+                        await _site_wait(asyncio.sleep(interval))
             active = state.status(formats) if state else _CHAPTERS_LOADING
             await progress.start_phase(active)
             try:
-                result = await operation()
+                try:
+                    result = await operation()
+                finally:
+                    if ao3 and state is not None:
+                        queues.ao3_next_download = monotonic() + queues.ao3_download_interval
             except FicbookRateLimitError as error:
+                if not ao3:
+                    raise
                 queues.record_ao3_rate_limit(error.retry_after, now=monotonic())
                 continue
-            queues.clear_ao3_rate_limit()
+            except RanobelibSiteUnavailableError as error:
+                if ao3:
+                    raise
+                queues.ranobelib_api_down = isinstance(error, RanobelibApiError)
+                queues.ranobelib_retry_at = monotonic() + 900
+                logger.warning('ranobelib_pause cause=%s retry_seconds=900', type(error).__name__)
+                continue
+            except FicbookError as error:
+                cause = error.__cause__
+                if not ao3 or not (isinstance(cause, BrowserTransientError) or is_transient_ao3_error(cause)):
+                    raise
+                pause = next(retries, None)
+                if pause is None:
+                    raise
+                logger.warning('ao3_temporary_failure cause=%s retry_seconds=%d', type(cause).__name__, pause)
+                text = f'Соединение с AO3 прервалось. Заявка в очереди. Повторю через {pause // 60} мин.'
+                await progress.start_phase(state.with_identity(text) if state else text, thread_updates=False)
+                with suspend_deadline():
+                    await _site_wait(asyncio.sleep(pause))
+                continue
+            queues.outage_started.pop(site, None)
+            queues.outage_reported.discard(site)
+            if ao3:
+                queues.clear_ao3_rate_limit()
+            else:
+                queues.ranobelib_retry_at = 0.0
+                queues.ranobelib_api_down = False
             return result
     finally:
-        queues.ao3_request_lock.release()
+        if acquired:
+            lock.release()
 
 
 async def _wait_for_ao3_recovery(queues, progress, formats, *, state=None):

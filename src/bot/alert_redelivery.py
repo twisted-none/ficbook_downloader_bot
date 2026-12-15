@@ -11,11 +11,12 @@ import re
 from uuid import uuid4
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 from aiogram.utils.text_decorations import html_decoration
 
-from src.bot.telegram_delivery import deliver
+from src.bot.telegram_delivery import TelegramDeliveryError, deliver
+from src.sources.ficbook import MissingWorkError
 from src.storage.alert_retries import AlertRetry, AlertRetryStore
 from src.bot.alert_relay import PREFIX as CARD_RETRY_PREFIX, relay_card_retry
 from src.core.retry_logging import log_retry
@@ -336,6 +337,16 @@ class AlertRedelivery:
             if delivery.deferred:
                 if not queued:
                     await self._status(message, token, 'Задание сохранено. Повторится после /resume.', busy=True)
+            elif isinstance(delivery.error, MissingWorkError):
+                try:
+                    await deliver(target, lambda: target.answer(
+                        f"{request.url}\n{delivery.error.user_message}", parse_mode=None,
+                        disable_web_page_preview=True))
+                except (TelegramAPIError, TelegramDeliveryError):
+                    logger.warning('Missing work notice could not be delivered retry_id=%s', retry_id)
+                if not queued:
+                    await self._delete(message, token)
+                return True
             elif request.delivered:
                 log_retry(logger, 'alert_retry_succeeded', retry_id=retry_id,
                           alert_id=message.message_id, url=request.url,

@@ -238,6 +238,7 @@ class MaintenanceFlowTests(unittest.IsolatedAsyncioTestCase):
         from tests.test_download_status_flow import IncomingMessage, NoopAction
         queues = DownloadQueuePool()
         queues.ao3_recovery.interval = 0.001
+        queues.ao3_download_interval = 0.001
         client = SimpleNamespace(download=Mock(side_effect=[AO3SiteUnavailableError('maintenance'),
                                                            Story('Book', 'Writer', URL)]))
         message = IncomingMessage()
@@ -270,6 +271,7 @@ class MaintenanceFlowTests(unittest.IsolatedAsyncioTestCase):
         from tests.test_download_status_flow import IncomingMessage
         queues = DownloadQueuePool()
         queues.ao3_recovery.interval = 0.001
+        queues.ao3_download_interval = 0.001
         client = SimpleNamespace(download=Mock(side_effect=[AO3SiteUnavailableError('maintenance'),
                                                            Story('Book', 'Writer', URL)]))
         message = IncomingMessage()

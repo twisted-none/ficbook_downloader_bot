@@ -26,7 +26,7 @@ from fanficfare import adapters, exceptions
 from fanficfare.configurable import Configuration
 from fanficfare.exceptions import HTTPErrorFFF
 
-from src.sources.ao3 import AO3WorkUnavailableError, FULL_WORK_QUERY, download_html_chapters
+from src.sources.ao3 import AO3WorkUnavailableError, FULL_WORK_QUERY, download_html_chapters, download_link
 from src.sources.ao3_status import AO3MaintenanceError, AO3RateLimitError
 from src.sources.collections import FicbookCollection, load_collection
 from src.sources.fikbooks import FikbooksClient, FikbooksError, FikbooksNotFoundError, FikbooksRateLimitError
@@ -35,11 +35,14 @@ from src.sources.litnet import (
     LitnetClient,
     LitnetError,
     LitnetLoginError,
+    LitnetNotFoundError,
     LitnetPaidBookError,
     LitnetRateLimitError,
 )
 from src.sources.ranobelib import (
     RanobelibAccessError,
+    RanobelibApiUnavailableError,
+    RanobelibBlockedError,
     RanobelibClient,
     RanobelibError,
     RanobelibLoginError,
@@ -89,6 +92,18 @@ class FicbookError(Exception):
 
 class FicbookNotFoundError(FicbookError):
     """Ficbook story does not exist or is not available by this URL."""
+
+
+class MissingWorkError(FicbookNotFoundError):
+    """Confirmed missing work, including on an admin retry."""
+
+
+class RanobelibSiteUnavailableError(FicbookError):
+    pass
+
+
+class RanobelibApiError(RanobelibSiteUnavailableError):
+    pass
 
 
 class FicbookRateLimitError(FicbookError):
@@ -406,6 +421,10 @@ class FicbookClient:
         if _is_ranobelib_url(normalized):
             try:
                 return self.ranobelib.download(normalized, progress, chapter_numbers)
+            except RanobelibApiUnavailableError as exc:
+                raise RanobelibApiError(str(exc), user_message=exc.user_message) from exc
+            except RanobelibBlockedError as exc:
+                raise RanobelibSiteUnavailableError(str(exc)) from exc
             except RanobelibNotFoundError as exc:
                 raise FicbookNotFoundError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
             except RanobelibRateLimitError as exc:
@@ -417,6 +436,8 @@ class FicbookClient:
         if _is_litnet_url(normalized):
             try:
                 return self.litnet.download(normalized, progress, chapter_numbers)
+            except LitnetNotFoundError as exc:
+                raise MissingWorkError(str(exc)) from exc
             except LitnetPaidBookError as exc:
                 raise FicbookPaidContentError(
                     str(exc),
@@ -509,6 +530,10 @@ class FicbookClient:
         if _is_ranobelib_url(normalized):
             try:
                 return self.ranobelib.preview(normalized)
+            except RanobelibApiUnavailableError as exc:
+                raise RanobelibApiError(str(exc), user_message=exc.user_message) from exc
+            except RanobelibBlockedError as exc:
+                raise RanobelibSiteUnavailableError(str(exc)) from exc
             except RanobelibNotFoundError as exc:
                 raise FicbookNotFoundError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
             except RanobelibRateLimitError as exc:
@@ -520,6 +545,8 @@ class FicbookClient:
         if _is_litnet_url(normalized):
             try:
                 return self.litnet.preview(normalized)
+            except LitnetNotFoundError as exc:
+                raise MissingWorkError(str(exc)) from exc
             except LitnetPaidBookError as exc:
                 raise FicbookPaidContentError(
                     str(exc),
@@ -697,7 +724,15 @@ class FicbookClient:
             full_url = f'https://archiveofourown.org/works/{identifier}?{FULL_WORK_QUERY}'
             page, target = adapter.get_request_redirected(full_url)
             if work_id(target) == identifier:
-                return parse_browser_work(url, {'page': page, 'download': ''}, chapter_numbers)
+                try:
+                    return parse_browser_work(url, {'page': page, 'download': ''}, chapter_numbers)
+                except BrowserDownloadError:
+                    # Reuse the official menu instead of requesting the index and menu again.
+                    link = download_link(page, url)
+                    if not link or 'workskin' not in page:
+                        return None
+                    html = adapter.get_request(link, usecache=False)
+                    return parse_browser_work(url, {'page': page, 'download': html}, chapter_numbers)
         except (BrowserDownloadError, ResponseLimitError):
             pass  # The existing loader can still handle incomplete or oversized full pages.
         except Exception as error:
@@ -909,6 +944,9 @@ class FicbookClient:
             except (URLError, TimeoutError, ConnectionError, IncompleteRead, ssl.SSLError) as exc:
                 if isinstance(exc, HTTPError):
                     exc.close()
+                    if (exc.code == 404 and data is None and exc.url == url
+                            and urlsplit(url).path.endswith('/ffshowfic.php')):
+                        raise MissingWorkError("Такого фанфика не существует. Возможно, он был удалён автором.") from exc
                 if _is_rate_limited(exc):
                     raise FicbookRateLimitError("Hogwartsnet временно ограничил запросы.", technical=repr(exc)) from exc
                 cause = exc.reason if isinstance(exc, URLError) and not isinstance(exc, HTTPError) else exc
@@ -929,7 +967,9 @@ class FicbookClient:
     def _hogwartsnet_metadata(self, soup: BeautifulSoup, source_url: str) -> dict[str, Any]:
         head = soup.select_one("td.fichead")
         if head is None:
-            raise FicbookNotFoundError("Не удалось найти фанфик по этой ссылке.")
+            if "такого фанфика не существует" in soup.get_text(" ", strip=True).casefold():
+                raise MissingWorkError("Такого фанфика не существует. Возможно, он был удалён автором.")
+            raise FicbookError("Hogwartsnet вернул неполную страницу. Попробуй позже.")
         title_node = head.select_one('a[href*="ffshowfic"] b') or head.select_one('a[href*="ffshowfic"]')
         author_node = head.select_one('a[href*="member.php"]')
         status_node = head.find("i")
@@ -1840,8 +1880,12 @@ def select_chapter_links(
 
 
 def _is_rate_limited(error: Exception) -> bool:
-    text = str(error).lower()
-    return "429" in text or "too many requests" in text
+    if isinstance(error, AO3RateLimitError):
+        return True
+    status = getattr(error, 'status_code', None) or getattr(error, 'code', None)
+    if status is not None:
+        return str(status) == '429'
+    return bool(re.search(r'(?i)(?:^|http(?: error)?[ :]+)429\b|too many requests', str(error)))
 
 
 def _report(progress: Callable[[str], None] | None, text: str) -> None:

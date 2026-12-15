@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from http.cookiejar import CookieJar
+from http.client import IncompleteRead
 from io import BytesIO
 import base64
 import hashlib
@@ -59,6 +60,14 @@ class RanobelibError(Exception):
 
 
 class RanobelibNotFoundError(RanobelibError):
+    pass
+
+
+class RanobelibBlockedError(RanobelibError):
+    pass
+
+
+class RanobelibApiUnavailableError(RanobelibError):
     pass
 
 
@@ -321,11 +330,12 @@ class RanobelibClient:
                     "RanobeLIB request blocked by security policy.",
                     user_message="Не удалось безопасно подключиться к RanobeLIB. Проверь настройки сети и прокси.",
                 ) from None
-            except (URLError, TimeoutError, json.JSONDecodeError):
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
                 if attempt < self._retry_attempts:
                     sleep(float(attempt))
                     continue
-                raise RanobelibError(
+                failure = RanobelibError if isinstance(error, json.JSONDecodeError) else RanobelibApiUnavailableError
+                raise failure(
                     "RanobeLIB request failed.",
                     user_message="RanobeLIB сейчас не отвечает. Попробуй повторить позже.",
                 ) from None
@@ -615,10 +625,21 @@ class RanobelibClient:
             return float(2**attempt)
 
     def _raise_http_error(self, error: HTTPError) -> None:
+        if error.code in {500, 502, 503, 504}:
+            raise RanobelibApiUnavailableError(
+                f"RanobeLIB API HTTP {error.code}.", user_message="Сервис RanobeLIB временно недоступен.",
+            ) from error
         if error.code == 404:
             raise RanobelibNotFoundError("Произведение RanobeLIB не найдено.") from error
         if error.code == 429:
             raise RanobelibRateLimitError("RanobeLIB временно ограничил запросы.") from error
+        if error.code == 403 and error.fp is not None:
+            try:
+                body = error.read(65536).lower()
+            except (OSError, IncompleteRead):
+                body = b''
+            if b'ddos-guard' in body and b'restricted access from your current ip' in body:
+                raise RanobelibBlockedError("RanobeLIB ограничил доступ с адреса сервера.") from error
         if error.code in {401, 403}:
             raise RanobelibAccessError(
                 f"RanobeLIB rejected content access with HTTP {error.code}.",
