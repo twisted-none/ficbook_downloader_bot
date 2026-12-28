@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import unittest
+from io import BytesIO
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from src.sources.ficbook import FicbookClient, FicbookError, FicbookLoginError
-from src.sources.ranobelib import RanobelibAccessError, RanobelibClient, RanobelibLoginError
+from src.sources.ranobelib import (
+    RanobelibAccessError, RanobelibBlockedError, RanobelibClient, RanobelibLoginError,
+)
 from src.sources.registry import extract_url, normalize_url, site_display_name, site_key
 
 
@@ -67,6 +68,56 @@ class FakeRanobelibClient(RanobelibClient):
 
 class RanobelibTests(unittest.TestCase):
     URL = "https://ranobelib.me/ru/42--test-novel"
+
+    def test_public_download_preserves_zero_and_skips_closed_translations(self):
+        for slug in (
+            "223838--dungeon-artist",
+            "128043--i-became-a-flashing-genius-at-the-magic-academy",
+            "20818--lord-of-the-mysteries",
+        ):
+            with self.subTest(slug=slug):
+                client = FakeRanobelibClient()
+                url = f"https://ranobelib.me/ru/book/{slug}"
+                chapters = [
+                    {"restricted_view": {"is_open": False}, "branches": [{}]},
+                    {"volume": 0, "number": 0, "restricted_view": False, "branches": [
+                        {"branch_id": 7, "restricted_view": {"is_open": 0}},
+                        {"branch_id": 0, "restricted_view": {"is_open": True}},
+                    ]},
+                ]
+                info = {"id": 1, "name": "Test"}
+                client._request_json = Mock(side_effect=[
+                    info, chapters, info, chapters, {"content": "<p>Prologue</p>"},
+                ])
+                self.assertEqual(len(client.preview(url).chapters), 1)
+                story = client.download(url)
+                self.assertIn("Prologue", story.chapters[0].html)
+                self.assertTrue(client._request_json.call_args.args[0].endswith(
+                    f"/{slug}/chapter?volume=0&number=0&branch_id=0"
+                ))
+
+    def test_closed_chapter_response_cannot_be_exported(self):
+        client = FakeRanobelibClient()
+        client._request_json = Mock(side_effect=[
+            {"id": 1}, [{"branches": [{}]}],
+            {"restricted_view": {"is_open": False}, "content": "<p>Preview</p>"},
+        ])
+        with self.assertRaises(RanobelibAccessError):
+            client.download(self.URL)
+
+    def test_403_stops_without_login_or_retry(self):
+        for body, expected in (
+            (b"Forbidden", RanobelibAccessError),
+            (b"DDoS-Guard Restricted access from your current IP", RanobelibBlockedError),
+        ):
+            with self.subTest(body=body):
+                client = RanobelibClient("fake", "fake", min_request_interval=0)
+                error = HTTPError(self.URL, 403, "Forbidden", {}, BytesIO(body))
+                client._api_opener = Mock(open=Mock(side_effect=error))
+                with patch.object(client, "_renew_authentication") as renew, self.assertRaises(expected):
+                    client.download(self.URL)
+                renew.assert_not_called()
+                client._api_opener.open.assert_called_once()
 
     def test_urls_are_supported_and_normalized_to_book_root(self) -> None:
         reader = "https://www.ranobelib.me/ru/42--test-novel/read/v2/c3?bid=9"
@@ -163,7 +214,6 @@ class RanobelibTests(unittest.TestCase):
         with (
             patch("src.sources.ranobelib.secrets.token_urlsafe", side_effect=["verifier", "oauth-state"]),
             patch.object(client, "_auth_open", return_value=("https://auth.lib.social/auth/login", login_page)),
-            patch.object(client, "_altcha_payload", return_value="proof"),
             patch.object(client, "_auth_submit", side_effect=submit),
             patch.object(
                 client,
@@ -176,32 +226,23 @@ class RanobelibTests(unittest.TestCase):
         self.assertEqual(submitted["_token"], "csrf")
         self.assertEqual(submitted["login"], "reader@example.com")
         self.assertEqual(submitted["password"], "secret")
-        self.assertEqual(submitted["altcha"], "proof")
+        self.assertNotIn("altcha", submitted)
         self.assertEqual(client._access_token, "access")
         self.assertEqual(client._refresh_token, "refresh")
         token_payload = token_request.call_args.args[0]
         self.assertEqual(token_payload["code"], "code-1")
         self.assertEqual(token_payload["code_verifier"], "verifier")
 
-    def test_altcha_payload_contains_matching_solution(self) -> None:
-        client = RanobelibClient(min_request_interval=0)
-        salt = "salt:123"
-        number = 7
-        target = hashlib.sha256(f"{salt}{number}".encode()).hexdigest()
-        challenge = {
-            "algorithm": "SHA-256",
-            "challenge": target,
-            "salt": salt,
-            "signature": "signed",
-            "maxnumber": 10,
-        }
-
-        with patch.object(client, "_auth_json", return_value=challenge):
-            encoded = client._altcha_payload()
-
-        payload = json.loads(base64.b64decode(encoded))
-        self.assertEqual(payload["number"], number)
-        self.assertEqual(payload["signature"], "signed")
+    def test_login_stops_before_submitting_a_challenge(self):
+        client = RanobelibClient("reader", "fake-password")
+        page = b'<form action="/auth/login"><altcha-widget></altcha-widget></form>'
+        with (
+            patch.object(client, "_auth_open", return_value=("https://auth.lib.social/auth/login", page)),
+            patch.object(client, "_auth_submit") as submit,
+            self.assertRaises(RanobelibLoginError),
+        ):
+            client._login_locked()
+        submit.assert_not_called()
 
     def test_api_request_uses_bearer_token_without_password(self) -> None:
         client = RanobelibClient("reader", "secret", min_request_interval=0)

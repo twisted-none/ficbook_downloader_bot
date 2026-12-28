@@ -87,7 +87,7 @@ class FairQueueTests(unittest.IsolatedAsyncioTestCase):
         await queue.run(lambda: asyncio.sleep(0), user_id=3)
         self.assertEqual(await pool.total_jobs(), 0)
 
-    async def test_upload_holds_capacity_until_files_are_sent(self):
+    async def test_upload_releases_capacity_before_files_are_sent(self):
         pool = DownloadQueuePool(max_active=1)
         first = pool.assign('https://archiveofourown.org/works/1').queue
         second = pool.assign('https://litnet.com/ru/reader/book-b1').queue
@@ -103,7 +103,8 @@ class FairQueueTests(unittest.IsolatedAsyncioTestCase):
         await uploading.wait()
         other = asyncio.create_task(second.run(lambda: asyncio.sleep(0), on_started=lambda: self.signal(other_started)))
         await asyncio.sleep(0)
-        self.assertFalse(other_started.is_set())
+        await asyncio.wait_for(other_started.wait(), 1)
+        self.assertFalse(task.done())
         release.set()
         await asyncio.wait_for(asyncio.gather(task, other), 2)
         self.assertTrue(other_started.is_set())

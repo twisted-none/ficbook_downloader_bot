@@ -62,7 +62,7 @@ from src.bot.alert_relay import PREFIX as CARD_RETRY_PREFIX, relay_card_retry
 from src.bot.types import PendingChapterSelection, PendingSupportMessage, SettingsDraft, SettingsSession
 from src.bot.sessions import ExpiringDict, ExpiringSet
 from src.bot.jobs import JobRegistry, current_job, download_key
-from src.bot.telegram_delivery import DeliveryDeferred, TelegramDeliveryError, deliver
+from src.bot.telegram_delivery import DeliveryDeferred, TelegramDeliveryError, deliver, telegram_delivery
 from src.bot.ui import (
     active_download_status as _active_download_status,
     cancel_keyboard as _cancel_keyboard,
@@ -197,6 +197,11 @@ class TelegramEditGate:
             if chat_id not in self._locks and len(self._locks) >= self._MAX_TRACKED_CHATS:
                 self._prune_stale_chats()
             lock = self._locks.setdefault(chat_id, asyncio.Lock())
+        # With a real bot, the shared delivery gate already serializes and paces
+        # each chat. Never build a second line of obsolete edits in front of it.
+        if getattr(message, 'bot', None) is not None:
+            await deliver(message, lambda: message.edit_text(text, **_job_markup()), optional=True)
+            return
         async with lock:
             delay = self._min_interval - (monotonic() - self._last_edit.get(chat_id, 0.0))
             if delay > 0:
@@ -236,6 +241,21 @@ class ProgressMessage:
         self._closed = False
         self._phase = 0
         self._thread_phase = 0
+        self._posts: set[asyncio.Task] = set()
+
+    async def post(self, text: str) -> None:
+        """Yield to the edit without holding the download worker on network I/O."""
+        if self._closed:
+            return
+        task = asyncio.create_task(self.set(text, force=True, _phase=self._phase))
+        self._posts.add(task)
+        task.add_done_callback(self._post_done)
+        await asyncio.sleep(0)
+
+    def _post_done(self, task: asyncio.Task) -> None:
+        self._posts.discard(task)
+        if not task.cancelled() and (error := task.exception()):
+            logger.warning('Skipped progress update (%s)', type(error).__name__)
 
     async def start_phase(self, text: str, *, thread_updates: bool = True) -> None:
         async with self._lock:
@@ -289,6 +309,9 @@ class ProgressMessage:
                 if "message is not modified" in str(exc).lower():
                     self._last_text = text
                     self._last_edited_at = monotonic()
+                    return
+                if "can't be edited" in str(exc).lower() or "message to edit not found" in str(exc).lower():
+                    self._message = None
                     return
                 logger.warning("Failed to edit progress message: %s", exc)
                 return
@@ -350,6 +373,10 @@ class ProgressMessage:
         return asyncio.run_coroutine_threadsafe(self.set(text, force=force, _phase=phase), self._loop)
 
     async def close(self) -> None:
+        for task in tuple(self._posts):
+            task.cancel()
+        if self._posts:
+            await asyncio.gather(*self._posts, return_exceptions=True)
         async with self._lock:
             self._closed = True
             self._clear_pending_locked()
@@ -583,6 +610,7 @@ async def on_queue_command(
         return
     saved = download_queues.saved_jobs
     counts = await download_queues.counts_by_site()
+    phases = {}
     if saved is not None:
         counts = {}
         for entry in saved.entries.values():
@@ -590,7 +618,10 @@ async def on_queue_command(
             active, waiting = counts.get(key, (0, 0))
             job = _jobs.get(entry.payload['token'])
             if job is not None and job.started and not job.waiting_for_site:
-                active += 1
+                detail = phases.setdefault(key, {'convert': 0, 'upload': 0})
+                if job.phase in detail:
+                    detail[job.phase] += 1
+                active += job.phase != 'upload'
             else:
                 waiting += 1
             counts[key] = (active, waiting)
@@ -614,7 +645,11 @@ async def on_queue_command(
             outage = ' · пауза после ограничения запросов'
             if waiting and not (saved and saved.paused):
                 outage += f' · следующая попытка примерно через {ceil(ao3_retry_in / 60)} мин.'
-        lines.append(f'{site_display_name("https://" + key)}: выполняется {active}, ждёт {waiting}{outage}')
+        detail = phases.get(key, {})
+        converting = detail.get('convert', 0)
+        extra = (f' · скачивание {active - converting}, создание файлов {converting}, '
+                 f'отправка в Telegram {detail.get("upload", 0)}') if detail else ''
+        lines.append(f'{site_display_name("https://" + key)}: выполняется {active}, ждёт {waiting}{extra}{outage}')
     await message.answer('\n'.join(lines))
 
 
@@ -1638,10 +1673,19 @@ def _my_queue_page(queues, user_id, chat_id, page):
             entry.id in saved.deferred or saved.paused and entry.id > saved.cutoff)
         if deferred:
             state = 'Пауза бота'
+        elif job is not None and job.phase == 'upload':
+            state = 'Отправка в Telegram'
+        elif job is not None and job.phase == 'convert':
+            state = 'Создание файлов'
+        elif key == 'ranobelib.me' and queues.ranobelib_retry_at > monotonic():
+            delay = max(1, ceil((queues.ranobelib_retry_at - monotonic()) / 60))
+            reason = 'Сбой API' if queues.ranobelib_api_down else 'Доступ ограничен'
+            state = f'{reason}, повтор примерно через {delay} мин'
         elif queues.is_site_unavailable(key):
             state = 'Ждёт восстановления площадки'
         elif key == 'archiveofourown.org' and queues.ao3_retry_at > monotonic():
-            state = 'Ждёт снятия ограничения AO3'
+            delay = max(1, ceil((queues.ao3_retry_at - monotonic()) / 60))
+            state = f'Ждёт снятия ограничения AO3, повтор примерно через {delay} мин'
         elif job is not None and job.waiting_for_site:
             state = 'Ждёт ответа площадки'
         elif job is not None and job.started:
@@ -1948,6 +1992,53 @@ async def _process_download(
     )
 
 
+_batch_tasks: dict[tuple[int, int], asyncio.Task] = {}
+
+
+async def _batch_status(message, key):
+    user_id, chat_id = key
+    status = None
+    previous = ''
+    try:
+        while True:
+            pending = _jobs.for_chat(user_id, chat_id)
+            if not pending and status is None:
+                return
+            uploading = sum(job.phase == 'upload' for job in pending)
+            processing = sum(job.started and not job.waiting_for_site for job in pending) - uploading
+            text = (f'📚 Массовая загрузка · осталось {len(pending)}\n'
+                    f'В очереди {len(pending) - processing - uploading} · обрабатываю {processing} · '
+                    f'отправляю {uploading}\nПодробнее в /myqueue' if pending else
+                    'Массовая загрузка завершена. В очереди больше нет работ.')
+            try:
+                if status is None:
+                    status = await deliver(message, lambda: message.answer(text), optional=True)
+                elif text != previous:
+                    await deliver(message, lambda: status.edit_text(text), optional=bool(pending))
+                previous = text
+            except (DeliveryDeferred, TelegramRetryAfter, TelegramNetworkError, TelegramServerError,
+                    TelegramDeliveryError):
+                pass
+            except (TelegramBadRequest, TelegramForbiddenError):
+                return
+            if not pending:
+                return
+            await asyncio.sleep(15)
+    finally:
+        _batch_tasks.pop(key, None)
+
+
+def _group_progress(message, job):
+    if job is None or job.parent is not None or job.kind != 'work':
+        return False
+    key = job.user_id, job.chat_id
+    if key not in _batch_tasks:
+        if len(_jobs.for_chat(*key)) < 3:
+            return False
+        _batch_tasks[key] = asyncio.create_task(_batch_status(message, key))
+    return True
+
+
 async def _process_download_impl(
     message: Message,
     ficbook_client: FicbookClient,
@@ -1983,6 +2074,7 @@ async def _process_download_impl(
             logger.warning('Could not look up download priority', exc_info=True)
     assignment = download_queues.assign(url)
     status: Message | None = initial_status if redelivery is None else None
+    grouped = redelivery is None and initial_status is None and _group_progress(message, job)
     progress = ProgressMessage(status, min_interval=5.0)
     progress_state = DownloadProgressState(source_url=url)
     progress_state.set_title(known_title)
@@ -2033,7 +2125,8 @@ async def _process_download_impl(
                 nonlocal status, progress
                 if root_job is not None:
                     root_job.started = False
-                if redelivery is not None:
+                    root_job.phase = 'queued'
+                if redelivery is not None or grouped:
                     return
                 text = _queue_status(
                     formats,
@@ -2059,22 +2152,17 @@ async def _process_download_impl(
                 await progress.set(text, force=True)
 
             async def on_started() -> None:
-                nonlocal status, progress
                 if root_job is not None:
                     root_job.started = True
+                    root_job.phase = 'download'
                 progress_state.start_attempt()
-                if redelivery is not None:
+                if redelivery is not None or grouped:
                     return
                 active_text = progress_state.status(formats)
-                if status is None:
-                    await progress.close()
-                    status = await _optional_status(message, active_text)
-                    progress = ProgressMessage(status, min_interval=5.0, initial_text=active_text)
-                else:
-                    await progress.set(active_text, force=True)
+                await progress.post(active_text)
 
             @bounded_async_operation
-            async def download_job() -> tuple[Story, list[tuple[str, bytes]]]:
+            async def download_job() -> tuple[Story, list[tuple[str, bytes]]] | None:
                 if progress is None:
                     raise RuntimeError("Active download status was not created")
                 active_progress = progress
@@ -2105,7 +2193,7 @@ async def _process_download_impl(
                     try:
                         await ensure_follow_is_active()
                         action = (ChatActionSender.upload_document(bot=message.bot, chat_id=message.chat.id)
-                                  if redelivery is None else nullcontext())
+                                  if redelivery is None and not grouped else nullcontext())
                         async with action:
                             async def fetch_story():
                                 return await run_worker(
@@ -2160,7 +2248,9 @@ async def _process_download_impl(
                 story = replace(story, opening_page=opening_page)
                 progress_state.set_title(story.title)
                 progress_state.set_stage('Создаю файлы')
-                await active_progress.set(progress_state.status(formats), force=True)
+                if root_job is not None:
+                    root_job.phase = 'convert'
+                await active_progress.post(progress_state.status(formats))
                 updater = asyncio.create_task(_active_progress_updater(active_progress, progress_state, formats))
                 try:
                     files = await _build_selected_files(story, formats, progress_state, status=active_progress,
@@ -2168,9 +2258,27 @@ async def _process_download_impl(
                 finally:
                     updater.cancel()
                     await asyncio.gather(updater, return_exceptions=True)
+                if entry is not None:
+                    # Stage before releasing the slot. Only the next upload reads the bytes back.
+                    saved.save_files(entry, story.title, files)
+                    return None
                 return story, files
 
-            async def send_completed(result: tuple[Story, list[tuple[str, bytes]]]) -> None:
+            async def send_completed(result=None) -> None:
+                if root_job is not None:
+                    root_job.started = True
+                    root_job.phase = 'upload'
+                async with telegram_delivery.upload_lock(getattr(message.bot, 'id', 0), message.chat.id):
+                    await ensure_follow_is_active()
+                    if entry is not None:
+                        staged = saved.load_files(entry)
+                        if staged is None:
+                            raise sqlite3.Error('Missing staged delivery')
+                        title, files = staged
+                        result = Story(title=title, author='', source_url=url), files
+                    await upload(result)
+
+            async def upload(result: tuple[Story, list[tuple[str, bytes]]]) -> None:
                 nonlocal delivered
                 story, files = result
                 file_stem = _safe_name(story.title)
@@ -2219,7 +2327,10 @@ async def _process_download_impl(
 
             level = PREMIUM_PRIORITY if priority else FAILOVER_PRIORITY if failover else 0
             try:
-                story, files = await current.queue.run(
+                if entry is not None and saved.has_files(entry):
+                    await send_completed()
+                    break
+                await current.queue.run(
                     download_job,
                     on_queued=on_queued,
                     on_started=on_started,
@@ -2333,7 +2444,7 @@ def _resource_error_text(error: Exception) -> str:
             if isinstance(error, QueueFullError) else escape(str(error)))
 
 
-async def _answer_status_with_retry(message: Message, text: str, **kwargs: Any) -> Message:
+async def _answer_status_with_retry(message: Message, text: str, *, wait_for_cooldown=False, **kwargs: Any) -> Message:
     job = current_job.get()
     if job is not None:
         job.text = text
@@ -2341,7 +2452,8 @@ async def _answer_status_with_retry(message: Message, text: str, **kwargs: Any) 
             kwargs.update(_job_markup())
     for attempt in range(TELEGRAM_SEND_ATTEMPTS):
         try:
-            return await deliver(message, lambda: message.answer(text, **kwargs))
+            return await deliver(message, lambda: message.answer(text, **kwargs),
+                                 wait_for_cooldown=wait_for_cooldown)
         except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as exc:
             delay = exc.retry_after + 1 if isinstance(exc, TelegramRetryAfter) else TELEGRAM_SEND_RETRY_DELAY_SECONDS
             if attempt + 1 == TELEGRAM_SEND_ATTEMPTS:
@@ -2353,6 +2465,8 @@ async def _answer_status_with_retry(message: Message, text: str, **kwargs: Any) 
 
 
 async def _acknowledge_link(message: Message) -> Message | None:
+    if message.from_user and len(_jobs.for_chat(message.from_user.id, message.chat.id)) >= 2:
+        return None
     identity = _download_identity(url=extract_download_url(message.text or '') or '')
     text = 'Ссылка получена. Подготавливаю загрузку...'
     return await _optional_status(message, text + '\n' + identity if identity else text)
@@ -2387,15 +2501,19 @@ async def _answer_document_with_retry(
     caption: str,
     reply_markup: Any,
 ) -> None:
-    for attempt in range(1, TELEGRAM_SEND_ATTEMPTS + 1):
+    attempt = 1
+    while True:
         try:
             await deliver(message, lambda: message.answer_document(
                 BufferedInputFile(payload, filename=filename),
                 caption=caption,
                 reply_markup=reply_markup,
-            ))
+            ), wait_for_cooldown=True)
             return
-        except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as exc:
+        except TelegramRetryAfter:
+            # A rejected request has no receipt. The gate waits the full RetryAfter on re-entry.
+            continue
+        except (TelegramNetworkError, TelegramServerError) as exc:
             if attempt >= TELEGRAM_SEND_ATTEMPTS:
                 raise TelegramDeliveryError('Telegram file send attempts exhausted: ' + type(exc).__name__) from None
             logger.warning(
@@ -2404,8 +2522,8 @@ async def _answer_document_with_retry(
                 attempt + 1,
                 TELEGRAM_SEND_ATTEMPTS,
             )
-            if not isinstance(exc, TelegramRetryAfter):
-                await asyncio.sleep(TELEGRAM_SEND_RETRY_DELAY_SECONDS)
+            attempt += 1
+            await asyncio.sleep(TELEGRAM_SEND_RETRY_DELAY_SECONDS)
 
 
 async def _site_wait(operation: Awaitable[None]) -> None:
@@ -2431,7 +2549,7 @@ async def _report_site_delay(queues, site, notify):
     if elapsed >= 21600 and site not in queues.outage_reported and notify and notify[1]:
         sender, admin = notify
         reason = ('HTTP 429' if site == 'AO3' else
-                  'API недоступен' if queues.ranobelib_api_down else 'ограничение доступа с IP сервера')
+                  'API недоступен' if queues.ranobelib_api_down else 'площадка ограничила доступ')
         try:
             await sender.send_message(admin, f'{site} · загрузки приостановлены более 6 часов. '
                                       f'Причина — {reason}. Заявки в очереди. Подробности в /queue.')
@@ -2516,9 +2634,7 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
             except RanobelibSiteUnavailableError as error:
                 if ao3:
                     raise
-                queues.ranobelib_api_down = isinstance(error, RanobelibApiError)
-                queues.ranobelib_retry_at = monotonic() + 900
-                logger.warning('ranobelib_pause cause=%s retry_seconds=900', type(error).__name__)
+                queues.record_ranobelib_failure(error, now=monotonic())
                 continue
             except FicbookError as error:
                 cause = error.__cause__
@@ -2538,8 +2654,7 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
             if ao3:
                 queues.clear_ao3_rate_limit()
             else:
-                queues.ranobelib_retry_at = 0.0
-                queues.ranobelib_api_down = False
+                queues.clear_ranobelib_pause()
             return result
     finally:
         if acquired:
@@ -2651,9 +2766,9 @@ async def _replace_status_with_notice(
 
 async def _answer_notice_safely(message: Message, text: str, **kwargs: Any) -> None:
     try:
-        await _answer_status_with_retry(message, text, **kwargs)
-    except (FicbookError, TelegramDeliveryError, TelegramForbiddenError, TelegramBadRequest):
-        logger.warning('Telegram error notice could not be delivered')
+        await _answer_status_with_retry(message, text, wait_for_cooldown=True, **kwargs)
+    except (FicbookError, TelegramDeliveryError, TelegramForbiddenError, TelegramBadRequest) as exc:
+        logger.warning('Telegram error notice could not be delivered (%s)', type(exc).__name__)
 
 
 def _user_error_message(error: Exception) -> str:
@@ -2739,6 +2854,7 @@ async def run_bot(settings: Settings) -> None:
     )
     client = FicbookClient(
         accounts=ficbook_accounts,
+        ao3_browser_first=settings.ao3_browser_first,
         site_accounts=_site_accounts(settings),
         request_delay=settings.ficbook_request_delay_seconds,
         retry_attempts=settings.ficbook_retry_attempts,
@@ -2774,7 +2890,7 @@ async def run_bot(settings: Settings) -> None:
 
     saved = DownloadJobs(settings.data_dir / 'download-queue.sqlite3', bot.id,
                          limits.max_queue_jobs, limits.max_collection_batches)
-    queues.saved_jobs = saved
+    queues.restore_site_pauses(saved)
     sessions_task = asyncio.create_task(_expire_sessions(saved))
     redelivery = AlertRedelivery(bot, settings.admin_chat_id, analytics_store.alert_retries, redownload, saved_jobs=saved)
     dispatcher['alert_redelivery'] = redelivery
@@ -2892,7 +3008,7 @@ async def run_bot(settings: Settings) -> None:
         reminder_task.cancel()
         author_task.cancel()
         await asyncio.gather(following_task, sessions_task, reminder_task, author_task, return_exceptions=True)
-        tasks = tuple(restore_tasks.values())
+        tasks = (*restore_tasks.values(), *_batch_tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -3058,7 +3174,7 @@ async def _build_selected_files(
     for index, fmt in enumerate(formats, 1):
         progress.set_stage(f'Создаю {fmt.upper()} ({index}/{len(formats)})')
         if status is not None:
-            await status.set(progress.status(formats), force=True)
+            await status.post(progress.status(formats))
         progress.set_actual(80 + round(index / total * 15))
         check_deadline()
         payload = await run_worker(builders[fmt], story)

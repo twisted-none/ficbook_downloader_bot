@@ -116,8 +116,9 @@ def _render(form):
         title = f'<b>Расширенный поиск {escape(name)}</b>\n' + (
             'Выбери фильтры или введи слова из названия.' if form.accept_title and form.title_field
             else 'Выбери фильтры и нажми «Найти».')
+        defaults = FicbookSearch()
         for index, (label, items) in enumerate(form.groups):
-            changed = any(item.key in form.filters.entries for item in items)
+            changed = any(form.filters.get(item) != defaults.get(item) for item in items)
             rows.append([button(('✓ ' if changed else '') + label, 'group', index)])
         rows.append([button('Сбросить всё', 'reset'), button('Найти', 'run')])
         rows.append([button('Сохранить фильтры', 'savepreset'), button('Мои фильтры', 'presets')])
@@ -251,6 +252,20 @@ def _modifier(query):
 async def _run_catalog_preview(queue, source, job, user_id):
     if source in {'ao3', 'ao3_tags'}:
         return await queue.run_preview(lambda: queue.run_ao3_read(job), user_id=user_id)
+    if source == 'ranobelib':
+        from src.sources.ficbook import RanobelibSiteUnavailableError
+        from src.sources.ranobelib import RanobelibBlockedError, RanobelibRateLimitError
+
+        async def read():
+            try:
+                return await job()
+            except (RanobelibBlockedError, RanobelibRateLimitError) as error:
+                raise RanobelibSiteUnavailableError(str(error)) from error
+
+        try:
+            return await queue.run_preview(lambda: queue.run_ranobelib_read(read), user_id=user_id)
+        except RanobelibSiteUnavailableError as error:
+            raise FicbookSearchError(str(error)) from error
     return await queue.run_preview(job, user_id=user_id)
 
 

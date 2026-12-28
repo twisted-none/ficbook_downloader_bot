@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -15,14 +16,15 @@ SLOT = threading.BoundedSemaphore(1)
 SEARCH_SLOT = threading.BoundedSemaphore(1)
 
 
-def download(identifier, *, search=False):
+def download(identifier, *, search=False, fikbooks=False):
+    script = 'fikbooks.py' if fikbooks else 'ficbook_search.py' if search else 'run.py'
     with tempfile.TemporaryDirectory(prefix='ao3-') as home, tempfile.TemporaryFile() as output:
         environment = {'PATH': '/opt/browser/bin:/usr/local/bin:/usr/bin:/bin', 'HOME': home,
                        'XDG_CACHE_HOME': home + '/cache', 'XDG_CONFIG_HOME': home + '/config',
                        'TMPDIR': home, 'PYTHONUNBUFFERED': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
         process = subprocess.Popen([
             '/usr/bin/xvfb-run', '-a', '-s', '-screen 0 1440x1100x24 -nolisten tcp',
-            '/opt/browser/bin/python', '-I', '/app/browser/ficbook_search.py' if search else '/app/browser/run.py', identifier,
+            '/opt/browser/bin/python', '-I', '/app/browser/' + script, identifier,
         ], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
             env=environment, start_new_session=True)
         try:
@@ -84,7 +86,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/health':
             return self.respond(200, b'{"ok":true}')
         parts = urlsplit(self.path)
-        search = parts.path == '/search/ficbook'
+        fikbooks = parts.path == '/render/fikbooks'
+        search = parts.path == '/search/ficbook' or fikbooks
         if search != self.search_only:
             return self.respond(404, b'{}')
         search_target = ''
@@ -93,8 +96,12 @@ class Handler(BaseHTTPRequestHandler):
             if set(query) != {'url'} or len(query['url']) != 1:
                 return self.respond(400, b'{}')
             search_target = query['url'][0]
+            if fikbooks:
+                from browser.fikbooks import valid_target
+                if not valid_target(search_target):
+                    return self.respond(400, b'{}')
             target = urlsplit(search_target)
-            if (len(search_target) > 8192 or target.scheme != 'https'
+            if not fikbooks and (len(search_target) > 8192 or target.scheme != 'https'
                     or target.netloc not in {'ficbook.net', 'www.ficbook.net'}
                     or not re.fullmatch(r'/find(?:-fanfics-[0-9]{1,20})?/?', target.path)):
                 return self.respond(400, b'{}')
@@ -102,12 +109,17 @@ class Handler(BaseHTTPRequestHandler):
         if not search and match is None and self.path != '/status':
             return self.respond(404, b'{}')
         slot = SEARCH_SLOT if search else SLOT
-        if not slot.acquire(blocking=False):
+        if not slot.acquire(timeout=15 if fikbooks else 0):
             return self.respond(503, b'{"error":"busy"}')
         try:
-            payload = download(search_target, search=True) if search else download('status' if self.path == '/status' else match[1])
+            if fikbooks:
+                payload = download(search_target, fikbooks=True)
+            elif search:
+                payload = download(search_target, search=True)
+            else:
+                payload = download('status' if self.path == '/status' else match[1])
             result = json.loads(payload)
-            if search:
+            if search and not fikbooks:
                 print(json.dumps({'event': 'ficbook_search_browser', 'stage': 'results',
                                   'reason': result.get('error', 'completed'),
                                   'http_status': result.get('http_status', 0),
@@ -140,5 +152,6 @@ class SearchHandler(Handler):
 
 
 if __name__ == '__main__':
+    sys.path.insert(0, '/app')
     handler = SearchHandler if os.getenv('BROWSER_SERVICE') == 'ficbook-search' else Handler
     ThreadingHTTPServer(('0.0.0.0', 8000), handler).serve_forever()

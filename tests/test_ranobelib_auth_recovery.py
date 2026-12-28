@@ -3,7 +3,10 @@ import unittest
 from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
-from src.sources.ranobelib import RanobelibAccessError, RanobelibClient, RanobelibLoginError
+from src.sources.ranobelib import (
+    RanobelibAccessError, RanobelibBlockedError, RanobelibClient, RanobelibLoginError,
+    RanobelibRateLimitError,
+)
 from src.sources.safe_http import UnsafeRequestError
 
 
@@ -51,13 +54,36 @@ class RanobelibAuthRecoveryTests(unittest.TestCase):
 
         def refresh():
             self.client._access_token = 'renewed'
-            return True
 
         with patch.object(self.client, '_refresh_locked', side_effect=refresh) as renew, \
                 patch.object(self.client, '_login_locked') as login:
             self.assertEqual(self.client._request_json(URL), {'id': 1})
         renew.assert_called_once()
         login.assert_not_called()
+
+    def test_failed_refresh_stops_without_password_login(self):
+        self.client._access_token, self.client._refresh_token = 'expired', 'fake-refresh'
+        self.client._api_opener = Mock(open=Mock(side_effect=[
+            HTTPError(URL, 401, 'Unauthorized', {}, None),
+            HTTPError(URL, 403, 'Forbidden', {}, None),
+        ]))
+        with patch.object(self.client, '_login_locked') as login, self.assertRaises(RanobelibLoginError):
+            self.client._request_json(URL)
+        login.assert_not_called()
+        self.assertEqual((self.client._access_token, self.client._refresh_token), ('', ''))
+
+    def test_challenge_and_rate_limit_stop_immediately(self):
+        page = response(None)
+        page.read.return_value = b'<html><title>DDoS-Guard</title></html>'
+        for result, error in (
+            (page, RanobelibBlockedError),
+            (HTTPError(URL, 429, 'Limited', {}, None), RanobelibRateLimitError),
+        ):
+            client = RanobelibClient(min_request_interval=0)
+            client._api_opener = Mock(open=Mock(side_effect=[result]))
+            with self.subTest(error=error), self.assertRaises(error):
+                client._request_json(URL)
+            client._api_opener.open.assert_called_once()
 
     def test_late_401_does_not_repeat_login_after_another_request_updated_token(self):
         self.client._access_token = 'expired'

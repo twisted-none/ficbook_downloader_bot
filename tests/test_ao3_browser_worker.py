@@ -9,6 +9,59 @@ from src.sources.safe_http import UnsafeRequestError
 
 
 class BrowserWorkerTests(unittest.TestCase):
+    def test_plain_firefox_documents_only_and_terminal_responses(self):
+        import runpy
+        import sys
+        from unittest.mock import MagicMock
+
+        api = MagicMock()
+        api.Error = RuntimeError
+        api.TimeoutError = TimeoutError
+        proxy = MagicMock()
+        proxy.return_value.__enter__.return_value = 'http://fixture'
+        with patch.dict(sys.modules, {'playwright.sync_api': api}), patch.object(sys, 'path', sys.path.copy()), \
+                patch('browser.transport.native_transport', proxy):
+            worker = runpy.run_module('browser.run')
+        launch = api.sync_playwright.return_value.__enter__.return_value.firefox.launch
+        context = launch.return_value.new_context.return_value
+        page = context.new_page.return_value
+        page.evaluate.return_value = False
+        page.title.return_value = 'Log In'
+        page.url = 'https://archiveofourown.org/users/login?return_to=work'
+
+        def goto(url, **kwargs):
+            route = context.route.call_args.args[1]
+            for kind in ('script', 'image', 'stylesheet', 'fetch', 'document'):
+                handler = Mock()
+                request = handler.request
+                request.resource_type = kind
+                request.frame = page.main_frame
+                request.method = 'GET'
+                request.url = url
+                route(handler)
+                if kind == 'document':
+                    handler.continue_.assert_called_once()
+                else:
+                    handler.abort.assert_called_once()
+            response = Mock(request=request, status=status, headers=headers)
+            dict(call.args for call in page.on.call_args_list)['response'](response)
+            return response
+
+        page.goto.side_effect = goto
+        for status, headers, reason in ((200, {}, 'login_required'), (403, {'cf-mitigated': 'challenge'}, 'browser_challenge'),
+                                        (429, {'retry-after': '721'}, 'limited')):
+            page.goto.reset_mock()
+            with self.assertRaises(worker['RateLimited' if status == 429 else 'BrowserFailure']) as caught:
+                worker['run']('123')
+            page.goto.assert_called_once()
+            if status == 429:
+                self.assertEqual(caught.exception.retry_after, '721')
+            else:
+                self.assertEqual(caught.exception.reason, reason)
+        self.assertEqual(launch.call_args.kwargs['proxy'], {'server': 'http://fixture'})
+        self.assertFalse(launch.call_args.kwargs['headless'])
+        self.assertFalse(launch.return_value.new_context.call_args.kwargs['java_script_enabled'])
+
     def setUp(self):
         self.enterContext(patch('browser.server.signal.SIGKILL', 9, create=True))
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -9,7 +10,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from math import ceil
-from time import monotonic
+from time import monotonic, time
 from threading import Lock
 from typing import Any, TypeVar
 
@@ -26,7 +27,9 @@ FAILOVER_PRIORITY = 1
 PREMIUM_PRIORITY = 2
 BATCH_LIMIT = 25
 AO3_INITIAL_COOLDOWN = 300
-AO3_MAX_FALLBACK_COOLDOWN = 3600
+AO3_MAX_FALLBACK_COOLDOWN = 21600
+RANOBE_INITIAL_COOLDOWN = 900
+RANOBE_MAX_COOLDOWN = 21600
 logger = logging.getLogger(__name__)
 QueueCallback = Callable[["QueueEstimate"], Awaitable[None]]
 StartedCallback = Callable[[], Awaitable[None]]
@@ -293,9 +296,6 @@ class DownloadQueue:
                 result = await job()
             finally:
                 _active_ticket.reset(context)
-            if on_completed:
-                await on_completed(result)
-            return result
         finally:
             async with self._condition:
                 self._capacity.jobs -= not admin_retry
@@ -320,6 +320,11 @@ class DownloadQueue:
             if updater:
                 updater.cancel()
                 await asyncio.gather(updater, return_exceptions=True)
+
+        # Delivery remains cancellable by the owner but no longer occupies the site worker.
+        if on_completed:
+            await on_completed(result)
+        return result
 
     async def estimate_for_new(self, *, priority: bool = False, user_id: int | None = None) -> QueueEstimate:
         token = object()
@@ -430,6 +435,7 @@ class DownloadQueuePool:
         self.ranobelib_request_lock = asyncio.Lock()
         self.ranobelib_retry_at = 0.0
         self.ranobelib_api_down = False
+        self._ranobe_delay = RANOBE_INITIAL_COOLDOWN
         self.ao3_next_download = 0.0
         self.ao3_download_interval = 60.0
         self.outage_started: dict[str, float] = {}
@@ -502,6 +508,66 @@ class DownloadQueuePool:
         queue = DownloadQueue(scheduler=self._preview_scheduler)
         return await queue.run(job, user_id=user_id)
 
+    def restore_site_pauses(self, saved: DownloadJobs) -> None:
+        # Persist wall-clock expiry only. Live scheduling always uses a monotonic clock.
+        self.saved_jobs = saved
+        wall, now = time(), monotonic()
+        for site, expiry, delay, reason in saved.site_pauses():
+            if expiry < wall - 86400:
+                saved.save_site_pause(site, 0, 0, '')
+                continue
+            deadline = now + max(0, expiry - wall)
+            if site == 'archiveofourown.org':
+                self.ao3_retry_at = deadline
+                self._ao3_fallback_cooldown = delay
+            elif site == 'ranobelib.me':
+                self.ranobelib_retry_at = deadline
+                self._ranobe_delay = delay
+                self.ranobelib_api_down = reason == 'api'
+
+    def _persist_pause(self, site, seconds, delay, reason):
+        if isinstance(self.saved_jobs, DownloadJobs):
+            try:
+                self.saved_jobs.save_site_pause(site, time() + seconds if seconds else 0, delay, reason)
+            except sqlite3.Error as error:
+                logger.error('site_pause_save_failed site=%s cause=%s', site, type(error).__name__)
+
+    def record_ranobelib_failure(self, error: Exception, *, now: float) -> None:
+        from src.sources.ficbook import RanobelibApiError
+        from src.sources.ranobelib import RanobelibRateLimitError
+        api_down = isinstance(error, RanobelibApiError)
+        limited = isinstance(error.__cause__, RanobelibRateLimitError)
+        if self.ranobelib_api_down != api_down:
+            self._ranobe_delay = RANOBE_INITIAL_COOLDOWN
+        self.ranobelib_api_down = api_down
+        delay = (error.__cause__.retry_after if limited else None) or self._ranobe_delay
+        self.ranobelib_retry_at = now + delay
+        # A short API outage is distinct from an explicit denial for the server.
+        self._ranobe_delay = min(delay * 2, 3600 if api_down else RANOBE_MAX_COOLDOWN)
+        reason = 'api' if api_down else '429' if limited else 'access'
+        self._persist_pause('ranobelib.me', delay, self._ranobe_delay, reason)
+        logger.warning('ranobelib_pause cause=%s retry_seconds=%d', reason, ceil(delay))
+
+    def clear_ranobelib_pause(self):
+        if self.ranobelib_retry_at:
+            self._persist_pause('ranobelib.me', 0, 0, '')
+        self.ranobelib_retry_at = 0.0
+        self.ranobelib_api_down = False
+        self._ranobe_delay = RANOBE_INITIAL_COOLDOWN
+
+    async def run_ranobelib_read(self, job: Callable[[], Awaitable[T]]) -> T:
+        from src.sources.ficbook import RanobelibSiteUnavailableError
+        if self.ranobelib_retry_at > monotonic() or self.ranobelib_request_lock.locked():
+            raise RanobelibSiteUnavailableError('Проверка RanobeLIB отложена. Попробуй позже.')
+        async with self.ranobelib_request_lock:
+            try:
+                result = await job()
+            except RanobelibSiteUnavailableError as error:
+                self.record_ranobelib_failure(error, now=monotonic())
+                raise
+            self.clear_ranobelib_pause()
+            return result
+
     def record_ao3_rate_limit(self, retry_after: float | None, *, now: float | None = None) -> int:
         delay = retry_after
         if delay is None:
@@ -510,10 +576,13 @@ class DownloadQueuePool:
         start = monotonic() if now is None else now
         self.ao3_retry_at = max(self.ao3_retry_at, start + max(1, delay))
         seconds = ceil(self.ao3_retry_at - start)
+        self._persist_pause('archiveofourown.org', seconds, self._ao3_fallback_cooldown, '429')
         logger.warning('ao3_rate_limit cooldown_seconds=%s retry_after_present=%s', seconds, retry_after is not None)
         return seconds
 
     def clear_ao3_rate_limit(self) -> None:
+        if self.ao3_retry_at:
+            self._persist_pause('archiveofourown.org', 0, 0, '')
         self.ao3_retry_at = 0.0
         self._ao3_fallback_cooldown = AO3_INITIAL_COOLDOWN
 
@@ -525,6 +594,7 @@ class DownloadQueuePool:
             raise AO3ReadPausedError('На AO3 технические работы. Попробуй позже.')
 
     async def run_ao3_read(self, job: Callable[[], Awaitable[T]], *, probing: bool = False) -> T:
+        from src.sources.ficbook import FicbookRateLimitError
         self._check_ao3_read(probing=probing)
         if self.ao3_request_lock.locked():
             raise AO3ReadPausedError('Бот уже обращается к AO3. Попробуй чуть позже.')
@@ -532,7 +602,7 @@ class DownloadQueuePool:
             self._check_ao3_read(probing=probing)
             try:
                 result = await job()
-            except AO3RateLimitError as error:
+            except (AO3RateLimitError, FicbookRateLimitError) as error:
                 delay = self.record_ao3_rate_limit(error.retry_after)
                 raise AO3ReadPausedError(f'AO3 ограничил запросы. Попробуй примерно через {ceil(delay / 60)} мин.') from error
             if not probing:

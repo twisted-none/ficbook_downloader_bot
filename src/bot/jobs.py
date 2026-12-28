@@ -41,6 +41,7 @@ class ActiveJob:
     owner: asyncio.Task | None = None
     started: bool = False
     waiting_for_site: bool = False
+    phase: str = 'queued'
     title: str = ''
 
 

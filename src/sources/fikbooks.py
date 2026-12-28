@@ -3,17 +3,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from html import escape
 from io import BytesIO
+import json
+import os
 import re
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit, urlunsplit
-from urllib.request import Request
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from bs4 import BeautifulSoup, Tag
 from PIL import Image
 
 from src.core.limits import (ResourceLimitError, bounded_operation, bounded_sleep,
                              check_chapter_count, check_deadline, current_limits,
-                             image_is_safe, read_bounded, validate_story)
+                             image_is_safe, read_bounded, request_timeout, validate_story)
 from src.core.models import Chapter, ChapterPreview, CoverImage, Story, StoryPreview
 from src.core.progress import report_title
 from src.sources.registry import FIKBOOKS_HOSTS, FIKBOOKS_PATH, normalize_fikbooks_url
@@ -30,6 +32,44 @@ class FikbooksNotFoundError(FikbooksError):
 
 class FikbooksRateLimitError(FikbooksError):
     pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise FikbooksError('Неожиданный ответ браузерного сервиса Fikbooks.')
+
+
+def _render(url):
+    endpoint = os.getenv('FICBOOK_SEARCH_BROWSER_URL', '').rstrip('/')
+    if endpoint not in {'http://ficbook-search-browser:8000', 'http://127.0.0.1:18081'}:
+        raise FikbooksError('Браузерный сервис Fikbooks недоступен.')
+    try:
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        try:
+            response = opener.open(endpoint + '/render/fikbooks?' + urlencode({'url': url}),
+                                   timeout=request_timeout(110))
+        except HTTPError as error:
+            response = error
+        with response:
+            data = json.loads(read_bounded(response))
+        if isinstance(data, dict) and data.get('work_id') == url:
+            if data.get('http_status') == 429:
+                raise FikbooksRateLimitError('Fikbooks временно ограничил запросы. Попробуй позже.')
+            if data.get('http_status') in (404, 410):
+                raise FikbooksNotFoundError('Фанфик или глава не найдены на Fikbooks.')
+            if (response.status == 200 and data.get('http_status') == 200 and not data.get('error')
+                    and data.get('url') == url and isinstance(data.get('html'), str)):
+                return BeautifulSoup(data['html'], 'lxml')
+    except (OSError, ValueError):
+        pass
+    raise FikbooksError('Не удалось открыть страницу Fikbooks в браузере. Попробуй позже.')
+
+
+def render_if_needed(soup, url, status):
+    if status == 200 and not soup.get_text(strip=True) and any(
+            'document.cookie' in script.text and 'reload' in script.text for script in soup.find_all('script')):
+        return _render(url)
+    return soup
 
 
 def _text(node: Tag | None) -> str:
@@ -174,9 +214,9 @@ class FikbooksClient:
             require_https_url(url, FIKBOOKS_HOSTS)
             request = Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; FicbookDownloaderBot/1.0)',
                                             'Accept-Language': 'ru-RU,ru;q=0.9'})
-            with self._opener.open(request, timeout=30) as response:
+            with self._opener.open(request, timeout=request_timeout(30)) as response:
                 data = read_bounded(response)
-            return BeautifulSoup(data.decode('utf-8', 'replace'), 'lxml')
+            return render_if_needed(BeautifulSoup(data.decode('utf-8', 'replace'), 'lxml'), url, response.status)
         except HTTPError as exc:
             with exc:
                 code = exc.code

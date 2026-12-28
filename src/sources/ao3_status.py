@@ -119,7 +119,7 @@ def _probe_http_status() -> AO3SiteStatus:
 def probe_status(*, propagate_rate_limit: bool = False) -> AO3SiteStatus:
     try:
         result = _probe_http_status()
-        if result in {AO3SiteStatus.UNKNOWN, AO3SiteStatus.CHALLENGED} and os.getenv('AO3_BROWSER_URL'):
+        if result is AO3SiteStatus.UNKNOWN and os.getenv('AO3_BROWSER_URL'):
             from src.sources.ao3_browser import probe_browser_status
             browser_result = probe_browser_status(propagate_rate_limit=True)
             if browser_result is not AO3SiteStatus.UNKNOWN:

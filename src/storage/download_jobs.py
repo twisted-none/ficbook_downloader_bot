@@ -31,6 +31,7 @@ class DownloadJobs:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch(mode=0o600, exist_ok=True)
         self.db = sqlite3.connect(path)
+        self.db.execute('PRAGMA foreign_keys = ON')
         self.library = Library(self.db, bot_id)
         self.bot_id = bot_id
         self.capacity = capacity
@@ -42,6 +43,14 @@ class DownloadJobs:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
                 payload TEXT NOT NULL, checkpoint TEXT NOT NULL DEFAULT '{}')''')
             self.db.execute('CREATE TABLE IF NOT EXISTS paused (bot_id INTEGER PRIMARY KEY)')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS site_pauses (
+                bot_id INTEGER NOT NULL, site TEXT NOT NULL, retry_at REAL NOT NULL,
+                next_delay INTEGER NOT NULL, reason TEXT NOT NULL,
+                PRIMARY KEY (bot_id, site))''')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS download_files (
+                download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, format TEXT NOT NULL, data BLOB NOT NULL,
+                PRIMARY KEY (download_id, format))''')
         self.entries = {row[0]: SavedDownload(row[0], json.loads(row[1]), json.loads(row[2]))
                         for row in self.db.execute('SELECT id, payload, checkpoint FROM downloads '
                                                    'WHERE bot_id = ? ORDER BY id', (bot_id,))}
@@ -50,6 +59,18 @@ class DownloadJobs:
         self.cutoff = 0
         self.generation = 0
         self.deferred: set[int] = set()
+
+    def site_pauses(self):
+        return self.db.execute('SELECT site, retry_at, next_delay, reason FROM site_pauses WHERE bot_id = ?',
+                               (self.bot_id,)).fetchall()
+
+    def save_site_pause(self, site: str, retry_at: float, next_delay: int, reason: str) -> None:
+        with self.db:
+            if retry_at:
+                self.db.execute('INSERT OR REPLACE INTO site_pauses VALUES (?, ?, ?, ?, ?)',
+                                (self.bot_id, site, retry_at, next_delay, reason))
+            else:
+                self.db.execute('DELETE FROM site_pauses WHERE bot_id = ? AND site = ?', (self.bot_id, site))
 
     def add(self, payload: dict, *, retry_token: str | None = None) -> SavedDownload:
         regular = not payload.get('alert')
@@ -67,11 +88,52 @@ class DownloadJobs:
         self._regular_count += regular
         return entry
 
+    def has_files(self, entry: SavedDownload) -> bool:
+        """A staged delivery can have zero pending files after the last receipt."""
+        return self.entries.get(entry.id) is entry and 'delivery_title' in entry.checkpoint
+
+    def save_files(self, entry: SavedDownload, title: str, files: list[tuple[str, bytes]]) -> None:
+        """Stage generated files atomically, preserving receipts from earlier attempts."""
+        checkpoint = {**entry.checkpoint, 'delivery_title': title}
+        sent = set(checkpoint.get('sent_formats', ()))
+        with self.db:
+            if not self._write_checkpoint(entry, checkpoint):
+                return
+            self.db.execute('DELETE FROM download_files WHERE download_id = ?', (entry.id,))
+            self.db.executemany('INSERT INTO download_files (download_id, position, format, data) '
+                                'VALUES (?, ?, ?, ?)',
+                                ((entry.id, index, fmt, data) for index, (fmt, data) in enumerate(files)
+                                 if fmt not in sent))
+        entry.checkpoint = checkpoint
+
+    def load_files(self, entry: SavedDownload) -> tuple[str, list[tuple[str, bytes]]] | None:
+        if not self.has_files(entry):
+            return None
+        rows = self.db.execute('SELECT format, data FROM download_files WHERE download_id = ? '
+                               'ORDER BY position', (entry.id,))
+        return entry.checkpoint['delivery_title'], rows.fetchall()
+
+    def _write_checkpoint(self, entry: SavedDownload, checkpoint: dict) -> bool:
+        if self.entries.get(entry.id) is not entry:
+            return False
+        cursor = self.db.execute('UPDATE downloads SET checkpoint = ? WHERE id = ? AND bot_id = ?',
+                                 (json.dumps(checkpoint), entry.id, self.bot_id))
+        return cursor.rowcount == 1
+
     def save(self, entry: SavedDownload, **changes) -> None:
         checkpoint = {**entry.checkpoint, **changes}
+        advanced = checkpoint.get('processed', 0) != entry.checkpoint.get('processed', 0)
+        if advanced:
+            checkpoint.pop('delivery_title', None)
+            checkpoint['sent_formats'] = changes.get('sent_formats', [])
         with self.db:
-            self.db.execute('UPDATE downloads SET checkpoint = ? WHERE id = ? AND bot_id = ?',
-                            (json.dumps(checkpoint), entry.id, self.bot_id))
+            if not self._write_checkpoint(entry, checkpoint):
+                return
+            if advanced:
+                self.db.execute('DELETE FROM download_files WHERE download_id = ?', (entry.id,))
+            elif self.has_files(entry) and 'sent_formats' in changes:
+                self.db.executemany('DELETE FROM download_files WHERE download_id = ? AND format = ?',
+                                    ((entry.id, fmt) for fmt in changes['sent_formats']))
         entry.checkpoint = checkpoint
 
     def finish(self, entry: SavedDownload, *, delivered: bool = False) -> None:

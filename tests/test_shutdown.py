@@ -63,7 +63,7 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         from tempfile import TemporaryDirectory
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        settings = SimpleNamespace(bot_token='111111:fake_test_token', alert_bot_token='',
+        settings = SimpleNamespace(bot_token='111111:fake_test_token', alert_bot_token='', ao3_browser_first=True,
             database_url='unused', history_retention_days=30, data_dir=Path(temporary.name),
             admin_chat_id=9, premium_queue_user_ids=frozenset(), metrics_host='127.0.0.1', metrics_port=8000,
             litnet_login='', litnet_password='', ranobelib_login='', ranobelib_password='',

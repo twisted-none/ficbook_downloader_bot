@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
+from fanficfare.exceptions import HTTPErrorFFF
 
 from src.core.models import Chapter
 from src.core.limits import ResourceLimitError, ResponseLimitError
@@ -19,6 +20,25 @@ FULL_WORK_QUERY = 'view_full_work=true&view_adult=true'
 
 class AO3WorkUnavailableError(Exception):
     pass
+
+
+class AO3LoginRequiredError(AO3WorkUnavailableError):
+    def __init__(self):
+        super().__init__('Для доступа к этой работе требуется вход в AO3.')
+
+
+def is_login_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return (parts.scheme == 'https' and parts.netloc.lower() in {'archiveofourown.org', 'www.archiveofourown.org'}
+            and parts.path.rstrip('/') == '/users/login')
+
+
+def reject_challenge(html: bytes, url: str) -> None:
+    title = re.search(rb'<title\b[^>]*>\s*([^<]+)', html[:65536], re.I)
+    if title and title[1].lower().startswith((b'just a moment', b'attention required! | cloudflare',
+                                             b'shields are up', b'not a robot')):
+        if b'id="workskin"' not in html and b'id="chapters"' not in html:
+            raise HTTPErrorFFF(url, 403, 'Cloudflare challenge-platform')
 
 
 def require_available_work(html: bytes) -> None:
@@ -43,6 +63,8 @@ def download_link(page: str, work_url: str) -> str | None:
         return None
     soup = BeautifulSoup(page, 'lxml')
     for link in soup.select('li.download a[href]'):
+        if link.find_parent(class_='userstuff'):
+            continue
         href = str(link['href']).strip()
         try:
             absolute = urljoin(work_url, href)
@@ -51,8 +73,8 @@ def download_link(page: str, work_url: str) -> str | None:
             continue
         if (parsed.scheme == 'https'
                 and parsed.netloc.lower() in {'archiveofourown.org', 'download.archiveofourown.org'}
-                and parsed.path.startswith(f'/downloads/{work.group(1)}/')
-                and parsed.path.lower().endswith('.html')):
+                and re.fullmatch(rf'/downloads/{work.group(1)}/[^/\\]+\.html', parsed.path, re.I)
+                and not re.search(r'%2f|%5c', parsed.path, re.I)):
             return absolute
     return None
 
@@ -87,7 +109,7 @@ def parse_download(
         raise ValueError(f'AO3 HTML chapter count mismatch: {len(groups)} / {len(chapter_links)}')
     for group in groups:
         bodies = [node for node in group if node.name == 'div' and 'userstuff' in node.get('class', [])]
-        if len(bodies) != 1:
+        if len(bodies) != 1 or not bodies[0].get_text(' ', strip=True):
             raise ValueError('AO3 HTML download has missing or ambiguous chapter text')
 
     chapters = []
@@ -126,9 +148,11 @@ def download_html_chapters(
 ) -> list[Chapter] | None:
     try:
         page = adapter.get_request(adapter.url + adapter.addurl)
-    except (ResourceLimitError, AO3MaintenanceError, AO3RateLimitError):
+    except (ResourceLimitError, AO3MaintenanceError, AO3RateLimitError, AO3WorkUnavailableError):
         raise
     except Exception as exc:
+        if getattr(exc, 'status_code', None) in (403, 429):
+            raise
         logger.info('AO3 download menu unavailable (%s); using chapter loader', type(exc).__name__)
         return None
     link = download_link(page, work_url)
@@ -143,9 +167,11 @@ def download_html_chapters(
     except ResponseLimitError:
         logger.info('AO3 HTML export exceeds response limit; using chapter loader')
         return None
-    except (ResourceLimitError, AO3MaintenanceError, AO3RateLimitError):
+    except (ResourceLimitError, AO3MaintenanceError, AO3RateLimitError, AO3WorkUnavailableError):
         raise
     except Exception as exc:
+        if getattr(exc, 'status_code', None) in (403, 429):
+            raise
         logger.info('AO3 HTML download unavailable (%s); using chapter loader', type(exc).__name__)
         return None
     try:

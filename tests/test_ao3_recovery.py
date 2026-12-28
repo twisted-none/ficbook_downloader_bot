@@ -28,6 +28,28 @@ class AO3RecoveryTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         self.browser.return_value.fetch.assert_called_once_with(URL)
 
+    def test_prolonged_timeout_stops_page_retries(self):
+        with patch('src.sources.ao3_http.monotonic', side_effect=[0, 60]), \
+                patch('fanficfare.fetchers.RequestsFetcher.request', side_effect=requests.Timeout()) as send, \
+                self.assertRaises(requests.Timeout) as caught:
+            self.fetcher.request('GET', URL)
+        self.assertTrue(caught.exception.ao3_retry_exhausted)
+        send.assert_called_once()
+        self.browser.assert_not_called()
+        self.sleep.assert_not_called()
+
+    def test_public_retry_after_survives_an_unreadable_body(self):
+        from urllib.error import HTTPError
+        from unittest.mock import Mock
+        body = Mock(read=Mock(side_effect=TimeoutError))
+        self.browser.return_value.fetch.side_effect = HTTPError(URL, 429, 'Limited', {'Retry-After': '900'}, body)
+        with patch('fanficfare.fetchers.RequestsFetcher.request', side_effect=requests.Timeout()) as send, \
+                self.assertRaises(AO3RateLimitError) as caught:
+            self.fetcher.request('GET', URL)
+        self.assertEqual(caught.exception.retry_after, 900)
+        send.assert_called_once()
+        body.close.assert_called_once()
+
     def test_navigation_525_retries_same_page_instead_of_an_access_probe(self):
         navigation = URL.replace('?view_adult=true', '/navigate?view_adult=true')
         with patch('fanficfare.fetchers.RequestsFetcher.request',

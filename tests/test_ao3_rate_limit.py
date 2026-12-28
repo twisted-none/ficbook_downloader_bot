@@ -27,11 +27,12 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
             raw=Mock(headers={}), headers={'Retry-After': '720'}, close=Mock(),
         )
         with patch('requests.adapters.HTTPAdapter.send', return_value=response), \
-                patch('src.sources.ao3_http.read_bounded', return_value=b'Limited'), \
+                patch('src.sources.ao3_http.read_bounded', side_effect=TimeoutError) as read, \
                 self.assertLogs('src.sources.ao3_status', 'WARNING') as logs, \
                 self.assertRaises(AO3RateLimitError) as caught:
             request = SimpleNamespace(url=URL + '?view_full_work=true&private=fixture-value')
             AO3Adapter().send(request)
+        read.assert_not_called()
         self.assertEqual(caught.exception.retry_after, 720)
         self.assertIn('stage=full_work transport=http', logs.output[0])
         self.assertNotIn('fixture-value', logs.output[0])
@@ -78,7 +79,7 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
     def test_missing_retry_after_backs_off_and_success_resets_the_delay(self):
         queues = DownloadQueuePool()
         now = 100.0
-        for delay in (300, 600, 1200, 2400, 3600, 3600):
+        for delay in (300, 600, 1200, 2400, 4800, 9600, 19200, 21600, 21600):
             self.assertEqual(queues.record_ao3_rate_limit(None, now=now), delay)
             now += delay
         self.assertEqual(queues.record_ao3_rate_limit(7200, now=now), 7200)

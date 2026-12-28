@@ -13,6 +13,63 @@ from tests.test_download_status_flow import IncomingMessage, FastClient, NoopAct
 
 
 class TelegramDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_cooldown_is_local_and_does_not_drop_required_messages(self):
+        now = [100.0]
+
+        async def sleep(delay):
+            now[0] += delay
+
+        gate = TelegramDeliveryGate(clock=lambda: now[0], sleep=sleep)
+        message = IncomingMessage()
+        rejected = TelegramRetryAfter(method=SendMessage(chat_id=1, text='status'),
+                                      message='limited', retry_after=1411)
+        with patch('src.bot.telegram_delivery.telegram_delivery', gate):
+            with self.assertRaises(TelegramRetryAfter):
+                await gate.call(id(message.bot), 1, AsyncMock(side_effect=rejected), optional=True)
+            await gate.call(id(message.bot), 2, AsyncMock())
+            self.assertLess(now[0], 101)
+            await app._answer_notice_safely(message, 'failure')
+            self.assertEqual(len(message.statuses), 1)
+            self.assertGreaterEqual(now[0], 1512)
+            message.answer_document = AsyncMock(side_effect=[rejected] * 4 + [None])
+            await app._answer_document_with_retry(message, b'body', filename='book.txt',
+                                                  caption='book', reply_markup=None)
+            self.assertEqual(message.answer_document.await_count, 5)
+            self.assertGreaterEqual(now[0], 100 + 1412 * 5)
+
+    async def test_restart_sends_only_pending_files_without_contacting_source(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from src.storage.download_jobs import DownloadJobs, restoring_job
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'queue.db'
+            jobs = DownloadJobs(path, 1, 10)
+            url = 'https://ficbook.net/readfic/123'
+            entry = jobs.add({'url': url, 'token': 'restored', 'kind': 'work'})
+            jobs.save_files(entry, 'Title', [('txt', b'already sent'), ('epub', b'pending')])
+            jobs.save(entry, sent_formats=['txt'])
+            jobs.db.close()
+            queues = DownloadQueuePool()
+            queues.saved_jobs = DownloadJobs(path, 1, 10)
+            token = restoring_job.set(entry.id)
+            try:
+                client = Mock()
+                message = IncomingMessage()
+                with patch.object(app, '_start_download', AsyncMock(return_value=None)), \
+                        patch.object(app, '_finish_download', AsyncMock()), \
+                        patch.object(app, '_answer_document_with_retry', AsyncMock()) as send:
+                    result = await app._process_download(message, client, 999, None, object(), queues,
+                                                         url, ('txt', 'epub'), frozenset({1}))
+                self.assertTrue(result)
+                client.download.assert_not_called()
+                send.assert_awaited_once()
+                self.assertEqual(send.await_args.args[1], b'pending')
+                self.assertFalse(queues.saved_jobs.entries)
+            finally:
+                restoring_job.reset(token)
+                queues.saved_jobs.db.close()
+
     async def test_400_links_survive_status_flood_and_download_once_each(self):
         loop = asyncio.get_running_loop()
         was_debug = loop.get_debug()

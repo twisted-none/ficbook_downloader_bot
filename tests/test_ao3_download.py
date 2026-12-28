@@ -83,6 +83,19 @@ class AO3DownloadTests(unittest.TestCase):
         adapter.get_request.assert_called_once_with(DOWNLOAD_URL, usecache=False)
         client._get_story_metadata.assert_not_called()
 
+    def test_chapter_menu_preserves_selected_url_on_page_and_in_export(self):
+        from src.sources.ao3_browser import parse_browser_work
+        menu = ('<select id="selected_id"><option value="12">First</option>'
+                '<option value="/works/1/chapters/37">Second</option></select>')
+        for html in ('', export_html(2)):
+            with self.subTest(export=bool(html)):
+                story = parse_browser_work(WORK_URL, {'page': menu + PAGE, 'download': html}, {2})
+                self.assertEqual(story.chapters[0].source_url, WORK_URL + '/chapters/37')
+        for bad in ('12', '/works/2/chapters/37', 'https://other.example/chapters/37', ''):
+            page = menu.replace('/works/1/chapters/37', bad) + PAGE
+            story = parse_browser_work(WORK_URL, {'page': page, 'download': ''}, {2})
+            self.assertEqual(story.chapters[0].source_url, WORK_URL + '#chapter-2')
+
     def test_initial_full_page_rate_limit_does_not_run_another_transport(self):
         with patch('fanficfare.fetchers.RequestsFetcher.request',
                    side_effect=AO3RateLimitError({'Retry-After': '720'})) as request, \
@@ -149,7 +162,8 @@ class AO3DownloadTests(unittest.TestCase):
         adapter.getChapterTextNum.assert_called_once_with(WORK_URL + '/chapters/2', 1)
 
     def test_incomplete_or_non_export_html_is_not_returned_as_a_book(self) -> None:
-        for html in (export_html(1), '<html>Shields are up!</html>'):
+        blank = export_html(2).replace('Body 2<a href="#fn2">[1]</a>', ' ')
+        for html in (export_html(1), blank, '<html>Shields are up!</html>'):
             with self.subTest(html=html[:30]):
                 client, adapter = self.setup_client(2, html=html)
                 story = client._download_fanficfare_once(WORK_URL, FicbookAccount(), None, None)

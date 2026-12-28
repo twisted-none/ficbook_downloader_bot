@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html import escape
 from http.cookiejar import CookieJar
 from http.client import IncompleteRead
@@ -36,7 +38,6 @@ AUTH_AUTHORIZE_URL = "https://auth.lib.social/auth/oauth/authorize"
 AUTH_LOGIN_URL = "https://auth.lib.social/auth/login"
 AUTH_TOKEN_URL = "https://api.cdnlibs.org/api/auth/oauth/token"
 AUTH_CALLBACK_URL = "https://ranobelib.me/ru/front/auth/oauth/callback"
-ALTCHA_CHALLENGE_URL = "https://auth.lib.social/altcha/challenge"
 MAX_COVER_BYTES = 8 * 1024 * 1024
 MAX_ILLUSTRATION_BYTES = 16 * 1024 * 1024
 API_HOSTS = frozenset({"api.cdnlibs.org"})
@@ -76,7 +77,28 @@ class RanobelibAccessError(RanobelibError):
 
 
 class RanobelibRateLimitError(RanobelibError):
-    pass
+    def __init__(self, message: str, *, retry_after: str = "") -> None:
+        super().__init__(message)
+        try:
+            raw = retry_after.strip()
+            seconds = int(raw) if raw.isdigit() else (
+                parsedate_to_datetime(raw) - datetime.now(timezone.utc)).total_seconds()
+            self.retry_after = max(1, min(seconds, 253402300799))
+        except (ValueError, TypeError, OverflowError):
+            self.retry_after = None
+
+
+def check_site_restriction(error: HTTPError) -> None:
+    if error.code == 429:
+        raise RanobelibRateLimitError("RanobeLIB временно ограничил запросы.",
+                                      retry_after=(error.headers or {}).get('Retry-After', '')) from error
+    if error.code == 403 and error.fp is not None:
+        try:
+            body = error.read(65536).lower()
+        except (OSError, IncompleteRead):
+            return
+        if b'ddos-guard' in body and b'restricted access from your current ip' in body:
+            raise RanobelibBlockedError("RanobeLIB ограничил доступ с адреса сервера.") from error
 
 
 class RanobelibLoginError(RanobelibError):
@@ -242,16 +264,16 @@ class RanobelibClient:
             raise RanobelibError("RanobeLIB вернул некорректный список глав.")
         chapters: list[RanobelibChapter] = []
         for item in raw:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or not self._allows_view(item):
                 continue
             branch = self._available_branch(item.get("branches"))
             if branch is None:
                 continue
-            volume = str(item.get("volume") or "1")
-            number = str(item.get("number") or len(chapters) + 1)
+            volume = str(item["volume"]) if item.get("volume") not in (None, "") else "1"
+            number = str(item["number"]) if item.get("number") not in (None, "") else str(len(chapters) + 1)
             name = str(item.get("name") or "").strip()
             title = f"Том {volume}, глава {number}" + (f" — {name}" if name else "")
-            branch_id = str(branch.get("branch_id") or "")
+            branch_id = str(branch["branch_id"]) if branch.get("branch_id") is not None else ""
             chapters.append(RanobelibChapter(len(chapters) + 1, volume, number, title, branch_id))
         if not chapters:
             raise RanobelibAccessError(
@@ -265,7 +287,7 @@ class RanobelibClient:
         if chapter.branch_id:
             params["branch_id"] = chapter.branch_id
         data = self._request_json(f"{API_ROOT}/{slug}/chapter?{urlencode(params)}")
-        if not isinstance(data, dict) or not data.get("content"):
+        if not isinstance(data, dict) or not self._allows_view(data) or not data.get("content"):
             raise RanobelibAccessError(
                 f"RanobeLIB did not return chapter {chapter.index} content.",
                 user_message=f"Глава {chapter.index} недоступна для скачивания через RanobeLIB.",
@@ -309,7 +331,12 @@ class RanobelibClient:
                 request = self._api_request(url)
                 rejected_token = (request.get_header('Authorization') or '').removeprefix('Bearer ')
                 with self._api_opener.open(request, timeout=30) as response:
-                    payload = json.loads(read_bounded(response))
+                    body = read_bounded(response)
+                    if body.lstrip().startswith(b"<"):
+                        if self._requires_verification(body):
+                            raise RanobelibBlockedError("RanobeLIB требует дополнительную проверку.")
+                        raise RanobelibError("RanobeLIB вернул HTML вместо данных API.")
+                    payload = json.loads(body)
                 break
             except HTTPError as exc:
                 try:
@@ -319,7 +346,7 @@ class RanobelibClient:
                         continue
                     if exc.code == 401 and has_credentials:
                         raise RanobelibLoginError("RanobeLIB rejected the refreshed access token.") from None
-                    if exc.code in {429, 500, 502, 503, 504} and attempt < self._retry_attempts:
+                    if exc.code in {500, 502, 503, 504} and attempt < self._retry_attempts:
                         sleep(self._retry_delay(exc, attempt))
                         continue
                     self._raise_http_error(exc)
@@ -360,7 +387,8 @@ class RanobelibClient:
         with self._auth_lock:
             if self._access_token and self._access_token != rejected_token:
                 return
-            if self._refresh_token and self._refresh_locked():
+            if self._refresh_token:
+                self._refresh_locked()
                 return
             self._access_token = ""
             self._refresh_token = ""
@@ -386,6 +414,7 @@ class RanobelibClient:
         )
         page_url, body = self._auth_open(f"{AUTH_AUTHORIZE_URL}?{query}")
         self._require_auth_host(page_url)
+        self._check_auth_page(body)
         soup = BeautifulSoup(body, "lxml")
         form = soup.find("form", action=re.compile(r"/auth/login(?:$|\?)"))
         if not form:
@@ -397,7 +426,6 @@ class RanobelibClient:
             {
                 "login": self.login,
                 "password": self.password,
-                "altcha": self._altcha_payload(),
             }
         )
         callback_url, response_url, response_body = self._auth_submit(action, payload, page_url)
@@ -454,12 +482,11 @@ class RanobelibClient:
 
     def _submit_consent_if_present(self, body: bytes, referer: str) -> str:
         self._require_auth_host(referer)
+        self._check_auth_page(body)
         soup = BeautifulSoup(body, "lxml")
         if soup.find("form", action=re.compile(r"/auth/login(?:$|\?)")):
             raise RanobelibLoginError("RanobeLIB rejected the configured login or password.")
         form = soup.find("form", action=re.compile(r"/auth/oauth/authorize"))
-        if not form:
-            form = soup.find("form", method=re.compile(r"post", re.I))
         if not form:
             raise RanobelibLoginError("RanobeLIB did not return an OAuth authorization code.")
         action = urljoin(referer, str(form.get("action") or AUTH_AUTHORIZE_URL))
@@ -497,43 +524,13 @@ class RanobelibClient:
             raise RanobelibLoginError("RanobeLIB OAuth consent did not return a code.")
         return callback_url
 
-    def _altcha_payload(self) -> str:
-        challenge = self._auth_json(ALTCHA_CHALLENGE_URL, AUTH_LOGIN_URL)
-        algorithm = str(challenge.get("algorithm") or "")
-        hash_name = {"SHA-1": "sha1", "SHA-256": "sha256", "SHA-512": "sha512"}.get(algorithm)
-        salt = str(challenge.get("salt") or "")
-        target = str(challenge.get("challenge") or "")
-        try:
-            max_number = int(challenge.get("maxnumber"))
-        except (TypeError, ValueError) as exc:
-            raise RanobelibLoginError("RanobeLIB returned an invalid ALTCHA challenge.") from exc
-        if not hash_name or not salt or not target or not 0 <= max_number <= 2_000_000:
-            raise RanobelibLoginError("RanobeLIB returned an unsupported ALTCHA challenge.")
-        for number in range(max_number + 1):
-            digest = hashlib.new(hash_name, f"{salt}{number}".encode()).hexdigest()
-            if hmac.compare_digest(digest, target):
-                result = {
-                    "algorithm": algorithm,
-                    "challenge": target,
-                    "number": number,
-                    "salt": salt,
-                    "signature": str(challenge.get("signature") or ""),
-                }
-                raw = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
-                return base64.b64encode(raw).decode("ascii")
-        raise RanobelibLoginError("RanobeLIB ALTCHA challenge could not be solved.")
+    @staticmethod
+    def _requires_verification(body: bytes) -> bool:
+        return bool(re.search(rb"altcha|captcha|turnstile|challenge-platform|ddos-guard", body, re.I))
 
-    def _auth_json(self, url: str, referer: str) -> dict[str, Any]:
-        self._require_auth_host(url)
-        request = Request(url, headers={**self._browser_headers(referer), "Accept": "application/json"})
-        try:
-            with self._auth_opener.open(request, timeout=30) as response:
-                payload = json.loads(read_bounded(response))
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise _auth_request_error('authentication challenge', exc) from None
-        if not isinstance(payload, dict):
-            raise RanobelibLoginError("RanobeLIB returned an invalid authentication challenge.")
-        return payload
+    def _check_auth_page(self, body: bytes) -> None:
+        if self._requires_verification(body):
+            raise RanobelibLoginError("RanobeLIB requires interactive verification.")
 
     def _token_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         require_https_url(AUTH_TOKEN_URL, API_HOSTS)
@@ -558,7 +555,7 @@ class RanobelibClient:
             raise RanobelibLoginError("RanobeLIB returned an invalid OAuth token.")
         return token
 
-    def _refresh_locked(self) -> bool:
+    def _refresh_locked(self) -> None:
         try:
             token = self._token_request(
                 {
@@ -569,8 +566,9 @@ class RanobelibClient:
             )
             self._store_token(token)
         except RanobelibLoginError:
-            return False
-        return True
+            self._access_token = ""
+            self._refresh_token = ""
+            raise
 
     def _store_token(self, token: dict[str, Any]) -> None:
         access_token = str(token.get("access_token") or "").strip()
@@ -631,15 +629,7 @@ class RanobelibClient:
             ) from error
         if error.code == 404:
             raise RanobelibNotFoundError("Произведение RanobeLIB не найдено.") from error
-        if error.code == 429:
-            raise RanobelibRateLimitError("RanobeLIB временно ограничил запросы.") from error
-        if error.code == 403 and error.fp is not None:
-            try:
-                body = error.read(65536).lower()
-            except (OSError, IncompleteRead):
-                body = b''
-            if b'ddos-guard' in body and b'restricted access from your current ip' in body:
-                raise RanobelibBlockedError("RanobeLIB ограничил доступ с адреса сервера.") from error
+        check_site_restriction(error)
         if error.code in {401, 403}:
             raise RanobelibAccessError(
                 f"RanobeLIB rejected content access with HTTP {error.code}.",
@@ -807,6 +797,13 @@ class RanobelibClient:
             raise RanobelibNotFoundError("Некорректная ссылка RanobeLIB.")
         return candidates[0]
 
+    @staticmethod
+    def _allows_view(item: dict[str, Any]) -> bool:
+        restricted = item.get("restricted_view")
+        return restricted is None or restricted is False or (
+            isinstance(restricted, dict) and restricted.get("is_open") == 1
+        )
+
     def _available_branch(self, branches: Any) -> dict[str, Any] | None:
         if not isinstance(branches, list):
             return None
@@ -816,8 +813,7 @@ class RanobelibClient:
             moderation = branch.get("moderation")
             if isinstance(moderation, dict) and moderation.get("id") == 0:
                 continue
-            restricted = branch.get("restricted_view")
-            if not isinstance(restricted, dict) or restricted.get("is_open") is not False:
+            if self._allows_view(branch):
                 return branch
         return None
 

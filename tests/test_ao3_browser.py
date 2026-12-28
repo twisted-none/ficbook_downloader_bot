@@ -19,6 +19,57 @@ PAGE = '''<div id="main"><dl class="work meta"><dd class="chapters">2/2</dd>
 
 
 class AO3BrowserTests(unittest.TestCase):
+    def test_browser_first_is_opt_in_and_preserves_selection(self):
+        with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
+                patch('src.sources.ao3_browser.fetch_bundle', return_value={'page': PAGE, 'download': ''}) as fetch, \
+                patch.object(FicbookClient, '_download_once') as standard:
+            story = FicbookClient(ao3_browser_first=True).download(URL, chapter_numbers={2})
+        self.assertEqual([chapter.title for chapter in story.chapters], ['Second'])
+        fetch.assert_called_once()
+        standard.assert_not_called()
+
+    def test_browser_first_rate_limit_is_terminal(self):
+        from src.sources.ao3_status import AO3RateLimitError
+        from src.sources.ficbook import FicbookRateLimitError
+        with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
+                patch('src.sources.ao3_browser.fetch_bundle', side_effect=AO3RateLimitError({'Retry-After': '720'})), \
+                patch.object(FicbookClient, '_download_once') as standard, self.assertRaises(FicbookRateLimitError) as caught:
+            FicbookClient(ao3_browser_first=True).download(URL)
+        self.assertEqual(caught.exception.retry_after, 720)
+        standard.assert_not_called()
+
+    def test_only_login_redirect_uses_one_account_after_public_browser(self):
+        import io
+        from urllib.error import HTTPError
+        from src.sources.ficbook import FicbookAccount
+        account = FicbookAccount('fixture', 'placeholder')
+        client = FicbookClient(site_accounts={'archiveofourown.org': (account, account)}, ao3_browser_first=True)
+        for method in ('download', 'preview'):
+            for reason in ('login_required', 'browser_challenge', 'missing_work_metadata', 'http_403'):
+                body = ('{"error":"%s","stage":"full_work"}' % reason).encode()
+                error = HTTPError(URL, 502, 'Bad Gateway', {}, io.BytesIO(body))
+                with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
+                        patch.object(client, f'_{method}_once', side_effect=FicbookError('failed')) as standard, \
+                        patch('src.sources.ao3_browser.build_opener') as opener, self.assertRaises(FicbookError):
+                    opener.return_value.open.side_effect = error
+                    getattr(client, method)(URL)
+                opener.return_value.open.assert_called_once()
+                if reason == 'login_required':
+                    standard.assert_called_once()
+                    self.assertEqual(standard.call_args.args[1], account)
+                else:
+                    standard.assert_not_called()
+
+    def test_browser_first_preview_with_account(self):
+        from src.sources.ficbook import FicbookAccount
+        client = FicbookClient(site_accounts={'archiveofourown.org': (FicbookAccount('fixture', 'placeholder'),)},
+                               ao3_browser_first=True)
+        with patch('src.sources.ao3_browser.fetch_bundle', return_value={'page': PAGE, 'download': ''}), \
+                patch.object(client, '_preview_once') as standard:
+            preview = client.preview(URL)
+        self.assertEqual(len(preview.chapters), 2)
+        standard.assert_not_called()
+
     def test_full_work_metadata_chapters_and_selection(self):
         from src.sources.ao3_browser import parse_browser_work
         story = parse_browser_work(URL, {'page': PAGE, 'download': ''}, {2})
@@ -60,6 +111,7 @@ class AO3BrowserTests(unittest.TestCase):
     def test_denials_limits_and_other_sites_do_not_use_browser(self):
         for url, error in ((URL, HTTPErrorFFF(URL, 429, 'Rate limited')),
                            (URL, HTTPErrorFFF(URL, 403, 'Private')),
+                           (URL, HTTPErrorFFF(URL, 403, 'Cloudflare challenge-platform')),
                            (URL, requests.exceptions.SSLError()),
                            ('https://ficbook.net/readfic/123', requests.Timeout()),
                            (URL, ResourceLimitError())):
@@ -94,7 +146,7 @@ class AO3BrowserTests(unittest.TestCase):
     def test_preview_recovers_without_changing_normal_download(self):
         from src.core.models import StoryPreview
         error = FicbookError('transport')
-        error.__cause__ = HTTPErrorFFF(URL, 403, 'Cloudflare challenge-platform')
+        error.__cause__ = requests.Timeout()
         expected = StoryPreview('Book', 'Writer', URL)
         with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
                 patch.object(FicbookClient, '_preview_once', side_effect=error), \

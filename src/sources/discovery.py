@@ -16,7 +16,7 @@ from src.sources.ao3_status import AO3RateLimitError
 from src.sources.catalog_filters import ao3_tag_param
 from src.sources.ficbook_search import EXCLUSIONS, FicbookSearch
 from src.sources.ficbook_search import HOSTS as FICBOOK_HOSTS
-from src.sources.registry import FICBOOK_ID_PATTERN, FIKBOOKS_PATH, ZAHLEB_PATH, normalize_url
+from src.sources.registry import FICBOOK_ID_PATTERN, FIKBOOKS_HOSTS, FIKBOOKS_PATH, ZAHLEB_PATH, normalize_url
 from src.sources.safe_http import build_safe_opener, is_cloudflare_challenge, require_https_url
 
 
@@ -143,6 +143,12 @@ def _read(opener, url, allowed):
         suffix = f' (HTTP {code})' if code else ''
         raise DiscoveryError(f'Не удалось открыть список работ{suffix}. Попробуй позже.') from error
     soup = BeautifulSoup(payload, 'lxml')
+    if parts.hostname in FIKBOOKS_HOSTS and parts.path == '/advanced':
+        from src.sources.fikbooks import FikbooksError, render_if_needed
+        try:
+            soup = render_if_needed(soup, response.geturl(), getattr(response, 'status', 200))
+        except FikbooksError as error:
+            raise DiscoveryError(str(error)) from error
     if (ficbook_search and not soup.select_one(_WORK_SELECTORS)
             and not re.search(r'ничего не найдено|работы не найдены|по (?:вашему|твоему) запросу.{0,60}не найден[оы]|0[ ]+(?:работ|фанфиков)', soup.get_text(' ', strip=True), re.I)):
         raise FicbookSearchChallenge(url)
@@ -164,7 +170,9 @@ def _search_ranobelib(source, title, params):
                 data = json.loads(read_bounded(response))
         except (URLError, ValueError, TimeoutError) as error:
             if isinstance(error, HTTPError):
-                error.close()
+                from src.sources.ranobelib import check_site_restriction
+                with error:
+                    check_site_restriction(error)
             raise DiscoveryError('Каталог RanobeLIB временно недоступен.') from error
         if not isinstance(data, dict) or not isinstance(data.get('data'), list):
             raise DiscoveryError('RanobeLIB вернул неизвестный формат выдачи.')

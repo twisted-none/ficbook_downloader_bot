@@ -16,7 +16,7 @@ from src.core.limits import (ResourceLimitError, check_chapter_count, check_dead
                              current_limits, read_bounded, request_timeout)
 from src.core.models import Chapter, ChapterPreview, Story, StoryPreview
 from src.core.progress import report_title
-from src.sources.ao3 import parse_download, require_available_work
+from src.sources.ao3 import AO3LoginRequiredError, parse_download, require_available_work
 from src.sources.ao3_status import (AO3MaintenanceError, AO3RateLimitError, AO3_REQUEST_STAGES,
                                    require_no_maintenance)
 from src.sources.safe_http import require_https_url
@@ -27,7 +27,7 @@ BROWSER_FAILURE_REASONS = (
     'browser_challenge', 'navigation_timeout', 'navigation_error', 'work_page_incomplete',
     'missing_work_metadata', 'http_401', 'http_403', 'http_404', 'html_export_unavailable',
     'unexpected_download', 'response_too_large', 'worker_exit', 'worker_start_error',
-    'invalid_worker_response', 'timeout',
+    'invalid_worker_response', 'timeout', 'login_required',
 )
 
 
@@ -52,16 +52,23 @@ def eligible(error: Exception) -> bool:
     # Inspect the original cause, not friendly text or user-provided story text.
     seen = set()
     while error.__cause__ is not None and id(error) not in seen:
+        if isinstance(error, (AO3RateLimitError, ResourceLimitError)) or getattr(error, 'status_code', None) == 403:
+            return False
         seen.add(id(error))
         error = error.__cause__
     if any('HTTP ' + str(code) in failure for failure in getattr(error, 'ao3_failures', ())
-           for code in (401, 404, 429, 526)):
+           for code in (401, 403, 404, 410, 429, 526)):
         return False
     return not isinstance(error, ResourceLimitError) and (is_transient_ao3_error(error) or _browser_failure(error))
 
 
 def enabled_for(url: str, error: Exception) -> bool:
-    if not os.getenv('AO3_BROWSER_URL') or not eligible(error):
+    return browser_configured(url) and eligible(error)
+
+
+def browser_configured(url: str) -> bool:
+    if os.getenv('AO3_BROWSER_URL', '').rstrip('/') not in {
+            'http://ao3-browser:8000', 'http://127.0.0.1:18080'}:
         return False
     try:
         work_id(url)
@@ -120,6 +127,8 @@ def fetch_bundle(url: str) -> dict:
             error.close()
         if limited is not None:
             raise limited from None
+        if reason == 'login_required':
+            raise AO3LoginRequiredError() from None
         if status == 409:
             raise AO3MaintenanceError('AO3 сейчас на техническом обслуживании.') from None
         if status == 503:
@@ -171,6 +180,26 @@ def _clean(fragment: str, origin: str) -> str:
     return ''.join(str(node) for node in (soup.body or soup).contents)
 
 
+def _chapter_options(soup, origin: str, expected: int) -> list[tuple[str, str]]:
+    # Only a complete, unambiguous menu can be aligned by chapter position.
+    menu = soup.select_one('select#selected_id')
+    if not menu or menu.find_parent(class_='userstuff'):
+        return []
+    options = []
+    seen = set()
+    path = urlsplit(origin).path
+    for option in menu.select('option[value]'):
+        value = option['value'].strip()
+        if not value:
+            continue
+        match = re.fullmatch(rf'(?:(?:https://archiveofourown\.org)?{path}/chapters/)?([1-9][0-9]*)', value)
+        if not match or match[1] in seen:
+            return []
+        seen.add(match[1])
+        options.append((option.get_text(' ', strip=True), f'{origin}/chapters/{match[1]}'))
+    return options if len(options) == expected else []
+
+
 def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[int] | None) -> Story:
     identifier = work_id(url)
     origin = f'https://archiveofourown.org/works/{identifier}'
@@ -183,8 +212,8 @@ def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[in
     root = soup.select_one('#workskin')
     title_node = root.select_one('.preface h2.title') if root else None
     count = soup.select_one('dd.chapters')
-    match = re.fullmatch(r'([\d,]+)/([\d,]+|\?)', count.get_text(strip=True)) if count else None
-    if not root or not title_node or not match:
+    match = re.fullmatch(r'([0-9]+(?:,[0-9]{3})*)/([0-9]+(?:,[0-9]{3})*|\?)', count.get_text(strip=True)) if count else None
+    if not root or not title_node or not title_node.get_text(strip=True) or not match:
         raise BrowserDownloadError('AO3 не предоставил открытую страницу работы с числом глав.')
     expected = int(match[1].replace(',', ''))
     check_chapter_count(expected)
@@ -195,8 +224,10 @@ def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[in
     author = ', '.join(dict.fromkeys(authors)) or 'Anonymous'
     summary = root.select_one('.preface .summary .userstuff')
     description = _clean(str(summary), origin) if summary else ''
+    options = _chapter_options(soup, origin, expected)
     chapters = []
     if bundle['download']:
+        require_no_maintenance(bundle['download'])
         downloaded = BeautifulSoup(bundle['download'], 'lxml')
         bodies = downloaded.select('#chapters > div.userstuff')
         if len(bodies) != expected or any(not body.get_text(' ', strip=True) for body in bodies):
@@ -208,6 +239,8 @@ def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[in
             links = [{'title': title, 'url': origin}]
         if len(links) != expected:
             raise BrowserDownloadError('AO3 вернул неполный HTML-файл: число глав не совпадает.')
+        for link, (_, chapter_url) in zip(links, options):
+            link['url'] = chapter_url
         wanted = [(i, link) for i, link in enumerate(links, 1) if selected is None or i in selected]
         try:
             chapters = parse_download(_clean(bundle['download'], origin), links, wanted, description)
@@ -231,12 +264,15 @@ def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[in
             heading = group.select_one('h3.title')
             link = heading.select_one('a[href]') if heading else None
             chapter_path = chapter_path_pattern.fullmatch(str(link['href'])) if link else None
-            chapter_url = urljoin(origin, chapter_path[0]) if chapter_path else f'{origin}#chapter-{index}'
+            fallback_title, chapter_url = options[index - 1] if options else (title, f'{origin}#chapter-{index}')
+            if chapter_path:
+                chapter_url = urljoin(origin, chapter_path[0])
             fragment = BeautifulSoup(str(group), 'lxml')
             for node in fragment.select('.preface h3.title, h3.landmark'):
                 node.decompose()
-            chapters.append(Chapter.from_download(heading.get_text(' ', strip=True) if heading else title,
-                                                  _clean(str(fragment), origin), chapter_url))
+            label = heading.get_text(' ', strip=True) if heading else ''
+            chapters.append(Chapter.from_download(label or fallback_title or title, _clean(str(fragment), origin),
+                                                  chapter_url))
         notes = root.select_one(':scope > .preface > .notes > .userstuff')
         if notes and chapters:
             chapters[0].html = _clean(str(notes), origin) + chapters[0].html
@@ -264,22 +300,15 @@ def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[in
 
 def download_browser_work(url, progress=None, chapter_numbers=None, *, preview=False):
     if progress:
-        progress('Пробую резервный способ скачивания AO3 через браузер')
+        progress('Загружаю AO3 через браузер')
     bundle = fetch_bundle(url)
     story = parse_browser_work(url, bundle, chapter_numbers if not preview else None)
     report_title(progress, story.title)
     logger.info('AO3 browser recovered work %s with %s chapters via %s', work_id(url), len(story.chapters),
                 'Download' if bundle['download'] else 'full-work page')
     if preview:
-        soup = BeautifulSoup(bundle['page'], 'lxml')
-        chapter_ids = []
-        for option in soup.select('select#selected_id option[value]'):
-            number = re.fullmatch(r'(?:.*/chapters/)?([1-9][0-9]*)', option['value'])
-            if number:
-                chapter_ids.append(f'{story.source_url}/chapters/{number[1]}')
-        links = chapter_ids if len(chapter_ids) == len(story.chapters) else [c.source_url for c in story.chapters]
         return StoryPreview(story.title, story.author, story.source_url,
-                            [ChapterPreview(i, chapter.title, links[i - 1])
+                            [ChapterPreview(i, chapter.title, chapter.source_url)
                              for i, chapter in enumerate(story.chapters, 1)], status=story.status)
     if progress:
         progress(f'Скачиваю главы: {len(story.chapters)}/{len(story.chapters)}')

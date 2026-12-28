@@ -42,14 +42,14 @@ class AO3AvailabilityTests(unittest.TestCase):
                 self.assertRaises(AO3WorkUnavailableError):
             fetcher.request('GET', URL)
 
-    def test_failed_navigation_probes_public_work_for_real_access_reason(self):
+    def test_challenge_stops_navigation_without_probe(self):
         fetcher = FicbookClient()._build_config(URL, FicbookAccount()).get_fetcher()
         blocked = HTTPErrorFFF(URL, 403, 'Forbidden', b'<title>Shields are up!</title>')
-        with patch('fanficfare.fetchers.RequestsFetcher.request', side_effect=[blocked, FetcherResponse(HIDDEN, URL)]) as send, \
-                self.assertRaises(AO3WorkUnavailableError):
+        with patch('fanficfare.fetchers.RequestsFetcher.request', side_effect=blocked) as send, \
+                self.assertRaises(HTTPErrorFFF):
             fetcher.request('GET', URL)
-        self.assertEqual(send.call_count, 2)
-        self.assertEqual(send.call_args.args[:2], ('GET', 'https://archiveofourown.org/works/14454174?view_adult=true'))
+        send.assert_called_once()
+        self.browser.assert_not_called()
 
     def test_navigation_redirect_to_home_checks_work_before_accidental_login(self):
         fetcher = FicbookClient()._build_config(URL, FicbookAccount()).get_fetcher()
@@ -78,17 +78,15 @@ class AO3AvailabilityTests(unittest.TestCase):
                         fetcher.request(method, URL)
                 self.assertEqual(send.call_count, 1)
 
-    def test_challenge_uses_anonymous_bounded_public_fallback(self):
+    def test_success_status_with_challenge_is_terminal(self):
         fetcher = FicbookClient()._build_config(URL, FicbookAccount()).get_fetcher()
-        blocked = HTTPErrorFFF(URL, 403, 'Forbidden', b'<title>Shields are up!</title>')
-        self.browser.return_value.fetch.side_effect = None
-        self.browser.return_value.fetch.return_value = (b'<html>Public navigation</html>', URL)
-        with patch('fanficfare.fetchers.RequestsFetcher.request', side_effect=blocked):
-            result = fetcher.request('GET', URL, headers={'Cookie': 'fake-secret', 'Authorization': 'fake-secret'})
-        self.assertEqual(result.content, b'<html>Public navigation</html>')
-        self.browser.return_value.fetch.assert_called_once_with(URL)
-        self.browser.return_value.close.assert_called_once()
-        self.assertNotIn('fake-secret', repr(self.browser.call_args))
+        blocked = FetcherResponse(b'<title>Just a moment...</title>', URL)
+        with patch('fanficfare.fetchers.RequestsFetcher.request', return_value=blocked) as send, \
+                self.assertRaises(HTTPErrorFFF) as caught:
+            fetcher.request('GET', URL)
+        self.assertEqual(caught.exception.status_code, 403)
+        send.assert_called_once()
+        self.browser.assert_not_called()
 
     def test_anonymous_fallback_never_handles_login_posts_or_rate_limits(self):
         fetcher = FicbookClient()._build_config(URL, FicbookAccount()).get_fetcher()

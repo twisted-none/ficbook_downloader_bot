@@ -26,7 +26,8 @@ from fanficfare import adapters, exceptions
 from fanficfare.configurable import Configuration
 from fanficfare.exceptions import HTTPErrorFFF
 
-from src.sources.ao3 import AO3WorkUnavailableError, FULL_WORK_QUERY, download_html_chapters, download_link
+from src.sources.ao3 import (AO3LoginRequiredError, AO3WorkUnavailableError, FULL_WORK_QUERY,
+                             download_html_chapters, download_link, is_login_url)
 from src.sources.ao3_status import AO3MaintenanceError, AO3RateLimitError
 from src.sources.collections import FicbookCollection, load_collection
 from src.sources.fikbooks import FikbooksClient, FikbooksError, FikbooksNotFoundError, FikbooksRateLimitError
@@ -218,9 +219,11 @@ class FicbookClient:
         litnet_password: str = "",
         ranobelib_login: str = "",
         ranobelib_password: str = "",
+        ao3_browser_first: bool = False,
     ) -> None:
         self.accounts = accounts or (FicbookAccount(login, password),)
         self.site_accounts = site_accounts or {}
+        self.ao3_browser_first = ao3_browser_first
         self.request_delay = max(0.0, request_delay)
         self.retry_attempts = max(1, retry_attempts)
         self.retry_base_delay = max(0.0, retry_base_delay)
@@ -304,6 +307,11 @@ class FicbookClient:
             if account is not None and _is_ficbook_url(normalized)
             else self._accounts_for_url(normalized, rotate=True)
         )
+        anonymous = not any(a.login or a.password for a in accounts)
+        if self.ao3_browser_first and _site_key(normalized) == 'archiveofourown.org':
+            result = self._ao3_public_first(normalized, accounts, progress, chapter_numbers)
+            validate_story(result)
+            return result
         for index, account in enumerate(accounts, 1):
             for attempt in range(1, attempts + 1):
                 try:
@@ -336,7 +344,7 @@ class FicbookClient:
                     sleep(delay)
                 except FicbookError as exc:
                     from src.sources.ao3_browser import enabled_for
-                    if enabled_for(normalized, exc):
+                    if anonymous and enabled_for(normalized, exc):
                         result = self._ao3_browser_recovery(normalized, progress, chapter_numbers)
                         validate_story(result)
                         return result
@@ -356,6 +364,11 @@ class FicbookClient:
         attempts = 1 if _site_key(normalized) == 'archiveofourown.org' else self.retry_attempts
         last_rate_limit: FicbookRateLimitError | None = None
         accounts = self._accounts_for_url(normalized)
+        if self.ao3_browser_first and _site_key(normalized) == 'archiveofourown.org':
+            result = self._ao3_public_first(normalized, accounts, progress, preview=True)
+            validate_preview(result)
+            return result
+        anonymous = not any(a.login or a.password for a in accounts)
         for index, account in enumerate(accounts, 1):
             for attempt in range(1, attempts + 1):
                 try:
@@ -378,7 +391,7 @@ class FicbookClient:
                     sleep(delay)
                 except FicbookError as exc:
                     from src.sources.ao3_browser import enabled_for
-                    if enabled_for(normalized, exc):
+                    if anonymous and enabled_for(normalized, exc):
                         result = self._ao3_browser_recovery(normalized, progress, preview=True)
                         validate_preview(result)
                         return result
@@ -389,6 +402,19 @@ class FicbookClient:
                 technical=getattr(last_rate_limit, "technical", "") or str(last_rate_limit),
             ) from last_rate_limit
         raise FicbookError("Не удалось получить список глав.")
+
+    def _ao3_public_first(self, url, accounts, progress, chapter_numbers=None, *, preview=False):
+        try:
+            return self._ao3_browser_recovery(url, progress, chapter_numbers, preview=preview)
+        except FicbookError as exc:
+            if not isinstance(exc.__cause__, AO3LoginRequiredError):
+                raise
+            account = next((a for a in accounts if a.login and a.password), None)
+            if account is None:
+                raise
+        if preview:
+            return self._preview_once(url, account)
+        return self._download_once(url, account, progress, chapter_numbers)
 
     def _ao3_browser_recovery(self, url, progress=None, chapter_numbers=None, *, preview=False):
         from src.sources.ao3_browser import BrowserDownloadError, download_browser_work
@@ -428,7 +454,7 @@ class FicbookClient:
             except RanobelibNotFoundError as exc:
                 raise FicbookNotFoundError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
             except RanobelibRateLimitError as exc:
-                raise FicbookRateLimitError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
+                raise RanobelibSiteUnavailableError(str(exc)) from exc
             except RanobelibLoginError as exc:
                 raise FicbookLoginError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
             except (RanobelibAccessError, RanobelibError) as exc:
@@ -537,7 +563,7 @@ class FicbookClient:
             except RanobelibNotFoundError as exc:
                 raise FicbookNotFoundError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
             except RanobelibRateLimitError as exc:
-                raise FicbookRateLimitError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
+                raise RanobelibSiteUnavailableError(str(exc)) from exc
             except RanobelibLoginError as exc:
                 raise FicbookLoginError(str(exc), technical=repr(exc), user_message=exc.user_message) from exc
             except (RanobelibAccessError, RanobelibError) as exc:
@@ -658,7 +684,7 @@ class FicbookClient:
         is_ao3 = _site_key(normalized) == 'archiveofourown.org'
         try:
             adapter = self._adapter_for(normalized, account)
-            if is_ao3:
+            if is_ao3 and not (account.login or account.password):
                 whole_work = self._download_full_ao3_work(adapter, normalized, chapter_numbers)
                 if whole_work is not None:
                     report_title(progress, whole_work.title)
@@ -723,6 +749,8 @@ class FicbookClient:
             identifier = work_id(url)
             full_url = f'https://archiveofourown.org/works/{identifier}?{FULL_WORK_QUERY}'
             page, target = adapter.get_request_redirected(full_url)
+            if is_login_url(target):
+                raise AO3LoginRequiredError()
             if work_id(target) == identifier:
                 try:
                     return parse_browser_work(url, {'page': page, 'download': ''}, chapter_numbers)
@@ -739,7 +767,7 @@ class FicbookClient:
             # The standard adapter handles login and missing works, and retains its
             # existing transport retries when the browser service is unavailable.
             retry_with_standard_loader = (
-                isinstance(error, HTTPErrorFFF) and error.status_code in (401, 403, 404, 410)
+                isinstance(error, HTTPErrorFFF) and error.status_code in (401, 404, 410)
                 or is_transient_ao3_error(error)
             )
             if not retry_with_standard_loader or enabled_for(url, error):
@@ -1081,6 +1109,20 @@ class FicbookClient:
         return config
 
     def _get_story_metadata(self, adapter: Any, url: str, *, get_cover: bool = True) -> Any:
+        if _site_key(url) == 'archiveofourown.org':
+            try:
+                try:
+                    return adapter.getStoryMetadataOnly(get_cover=get_cover)
+                except AO3LoginRequiredError:
+                    if not (adapter.getConfig('username') and adapter.getConfig('password')):
+                        raise
+                    adapter.performLogin(url, '')
+                    return adapter.getStoryMetadataOnly(get_cover=get_cover)
+            except exceptions.FailedToDownload as exc:
+                # FanFicFare wraps token-dispenser errors, including Retry-After.
+                if isinstance(exc.__context__, AO3RateLimitError):
+                    raise exc.__context__ from None
+                raise
         if getattr(adapter, "getSiteDomain", lambda: "")() != "ficbook.net":
             return adapter.getStoryMetadataOnly(get_cover=get_cover)
         if not adapter.metadataDone:
@@ -1853,13 +1895,7 @@ def _is_ao3_transient_failure(url: str, error: Exception) -> bool:
     if is_transient_ao3_error(error):
         return True
     code = getattr(error, 'status_code', getattr(error, 'code', None))
-    if code is not None:
-        return code == 403 and _is_ao3_shields_error(url, error)
-    text = f"{error!r} {getattr(error, 'technical', '')}".lower()
-    return any(
-        marker in text
-        for marker in ("525", "shields are up", "not a robot", "cloudflare", "challenge-platform")
-    )
+    return code is None and '525' in repr(error)
 
 
 def select_chapter_links(

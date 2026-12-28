@@ -183,8 +183,11 @@ def _detail(row):
 async def _probe(queues, client, url, *, user_id=None):
     async def fetch():
         return await run_worker(client.preview, url)
-    if site_key(url) == 'archiveofourown.org':
+    site = site_key(url)
+    if site == 'archiveofourown.org':
         return await queues.run_preview(lambda: queues.run_ao3_read(fetch), user_id=user_id)
+    if site == 'ranobelib.me':
+        return await queues.run_preview(lambda: queues.run_ranobelib_read(fetch), user_id=user_id)
     return await queues.run_preview(fetch, user_id=user_id)
 
 

@@ -59,13 +59,13 @@ class MaintenanceRecognitionTests(unittest.TestCase):
                 FicbookClient().download(URL)
             self.assertNotIsInstance(caught.exception, AO3SiteUnavailableError)
 
-    def test_browser_can_confirm_recovery_when_plain_http_is_challenged(self):
+    def test_challenged_status_does_not_switch_transport(self):
         from src.sources.ao3_status import AO3SiteStatus, probe_status
         with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
                 patch('src.sources.ao3_status._probe_http_status', return_value=AO3SiteStatus.CHALLENGED), \
                 patch('src.sources.ao3_browser.probe_browser_status', return_value=AO3SiteStatus.AVAILABLE) as browser:
-            self.assertIs(probe_status(), AO3SiteStatus.AVAILABLE)
-        browser.assert_called_once()
+            self.assertIs(probe_status(), AO3SiteStatus.CHALLENGED)
+        browser.assert_not_called()
 
     def test_browser_probe_uses_status_endpoint_and_validates_its_result(self):
         import io, json

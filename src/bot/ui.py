@@ -273,7 +273,7 @@ def queue_status(
         return progress_text('\n'.join([
             f'Место в очереди: {position}.',
             ('Сервис RanobeLIB временно недоступен.' if ranobelib_api_down
-             else 'RanobeLIB временно ограничил доступ.') + ' Проверяю доступность каждые 15 минут.',
+             else 'RanobeLIB временно ограничил доступ.') + ' Время следующей проверки — в /myqueue.',
             'Когда доступ восстановится, загрузка продолжится автоматически.',
             '', f'Форматы: {format_list(formats)}.',
         ]), 0)

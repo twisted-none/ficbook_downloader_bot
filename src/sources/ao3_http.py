@@ -22,7 +22,8 @@ from urllib3.exceptions import NewConnectionError, ProtocolError, TimeoutError a
 from src.core.limits import (ResponseLimitError, bounded_sleep, check_deadline, current_limits,
                              read_bounded, request_timeout)
 from src.sources.fanficfare_http import SafeFanficFareFetcher
-from src.sources.ao3 import FULL_WORK_QUERY, require_available_work
+from src.sources.ao3 import (AO3LoginRequiredError, FULL_WORK_QUERY, is_login_url,
+                             reject_challenge, require_available_work)
 from src.sources.ao3_status import AO3RateLimitError, ao3_request_stage, require_no_maintenance
 from src.sources.collection_http import BrowserCollectionClient
 from src.sources.safe_http import (DeadlineHTTPResponse, UnsafeRequestError,
@@ -55,9 +56,7 @@ def _browser_failure(error: Exception) -> bool:
         return not isinstance(error, requests.exceptions.SSLError)
     if not isinstance(error, HTTPErrorFFF):
         return False
-    return error.status_code == 525 or (error.status_code == 403 and any(
-        marker in repr(error).lower() for marker in ('shields are up', 'not a robot', 'cloudflare', 'challenge-platform')
-    ))
+    return error.status_code == 525
 
 
 AO3_RESPONSE_SECONDS = 60
@@ -151,6 +150,11 @@ class AO3Adapter(HTTPAdapter):
         kwargs['stream'] = True
         response = super().send(request, **kwargs)
         try:
+            # A slow or truncated error body must not trigger another GET.
+            if response.status_code == 429:
+                raise AO3RateLimitError(response.headers, stage=ao3_request_stage(request.url), transport='http')
+            if response.headers.get('cf-mitigated') == 'challenge':
+                raise HTTPErrorFFF(request.url, 403, 'Cloudflare challenge-platform')
             if response.is_redirect or response.is_permanent_redirect:
                 response.raw.close()
                 payload = b''
@@ -158,9 +162,6 @@ class AO3Adapter(HTTPAdapter):
                 payload = read_bounded(_DecodedBody(response.raw))
             response._content = payload
             response._content_consumed = True
-            if response.status_code == 429:
-                require_no_maintenance(payload)
-                raise AO3RateLimitError(response.headers, stage=ao3_request_stage(request.url), transport='http')
             return response
         finally:
             response.close()
@@ -206,6 +207,7 @@ class AO3Session(requests.Session):
 
 class AO3RequestsFetcher(RequestsFetcher):
     allowed_hosts = HOSTS
+    login_attempted = False
 
     def condition_url(self, url):
         return SafeFanficFareFetcher.condition_url(self, url)
@@ -227,12 +229,19 @@ class AO3RequestsFetcher(RequestsFetcher):
             )
         require_https_url(url, HOSTS)
         parts = urlsplit(url)
+        if method == 'POST' and is_login_url(url):
+            if self.login_attempted:
+                raise AO3LoginRequiredError()
+            self.login_attempted = True
         probe = (urlunsplit(parts._replace(path=parts.path.removesuffix('/navigate'), query='view_adult=true'))
                  if (method == 'GET' and parameters is None and json is None
                      and re.fullmatch(r'/works/\d+/navigate', parts.path)) else None)
         attempts = 1 if parts.query == FULL_WORK_QUERY else 3
         result = self._request_page(method, url, headers=headers, parameters=parameters, json=json,
-                                    probe=probe, attempts=attempts)
+                                    attempts=attempts)
+        if (method == 'GET' and parts.path.startswith(('/works/', '/downloads/'))
+                and result.redirecturl and is_login_url(result.redirecturl)):
+            raise AO3LoginRequiredError()
         if probe and result.redirecturl and urlsplit(result.redirecturl).path in {'', '/'}:
             # AO3 sends unrevealed work indexes home; FFF mistakes home for a login wall.
             response = self._request_page('GET', probe, headers=headers, attempts=1)
@@ -241,7 +250,7 @@ class AO3RequestsFetcher(RequestsFetcher):
             require_available_work(result.content)
         return result
 
-    def _request_page(self, method, url, headers=None, parameters=None, json=None, *, probe=None, attempts=3):
+    def _request_page(self, method, url, headers=None, parameters=None, json=None, *, attempts=3):
         replay = (method == 'GET' and parameters is None and json is None
                   and re.match(r'^/(?:works|downloads)/', urlsplit(url).path))
         if not replay:
@@ -249,16 +258,18 @@ class AO3RequestsFetcher(RequestsFetcher):
         first_error = None
         failures = []
         browser = None
+        started = monotonic()
         try:
             for attempt in range(attempts):
                 check_deadline()
                 if attempt:
+                    if monotonic() - started + attempt >= AO3_RESPONSE_SECONDS:
+                        break
                     bounded_sleep(attempt)
-                # All transports and the optional access probe share three attempts.
-                public = attempt == 1 and _browser_failure(first_error)
-                access_probe = (attempt == 2 and probe and isinstance(first_error, HTTPErrorFFF)
-                                and first_error.status_code == 403)
-                transport = 'public' if public else 'access-probe' if access_probe else 'requests'
+                # Never switch an account session to an anonymous transport.
+                public = (attempt == 1 and _browser_failure(first_error)
+                          and not self.getConfig('username') and not self.getConfig('password'))
+                transport = 'public' if public else 'requests'
                 try:
                     if public:
                         # Do not forward account headers, cookies or request bodies.
@@ -266,32 +277,40 @@ class AO3RequestsFetcher(RequestsFetcher):
                             lambda target: require_https_url(target, HOSTS), allowed_hosts=HOSTS, timeout_seconds=25)
                         content, target = browser.fetch(url)
                         require_no_maintenance(content)
+                        reject_challenge(content, url)
                         return FetcherResponse(content, target)
-                    response = super().request('GET', probe if access_probe else url, headers=headers)
+                    response = super().request('GET', url, headers=headers)
                     require_no_maintenance(response.content)
-                    if not access_probe:
-                        return response
-                    require_available_work(response.content)
-                    break
+                    reject_challenge(response.content, url)
+                    return response
                 except (HTTPErrorFFF, requests.RequestException, URLError, TimeoutError, ConnectionError,
                         ProtocolError, UrllibTimeoutError) as error:
                     # AO3 also serves its maintenance page with HTTP 418 (and other codes).
                     # Classify the body before retry, access-denied or not-found handling.
                     if isinstance(error, HTTPError):
                         try:
+                            if error.code == 429:
+                                raise AO3RateLimitError(error.headers or {}, stage=ao3_request_stage(url),
+                                                        transport=transport) from error
                             encoding = error.headers.get('Content-Encoding', '').lower()
                             body = (_DecodedBody(HTTPResponse(
                                 body=error.fp, headers=error.headers.items(), preload_content=False,
                             )) if encoding in {'br', 'deflate'} else error)
-                            require_no_maintenance(read_bounded(body))
+                            payload = read_bounded(body)
+                            require_no_maintenance(payload)
+                            reject_challenge(payload, url)
                         finally:
                             error.close()
                     else:
-                        require_no_maintenance(getattr(error, 'data', None) or b'')
+                        payload = getattr(error, 'data', None) or b''
+                        require_no_maintenance(payload)
+                        reject_challenge(payload, url)
                     if getattr(error, 'code', getattr(error, 'status_code', None)) == 429:
                         raise AO3RateLimitError(getattr(error, 'headers', None) or {},
-                                                stage=ao3_request_stage(probe if access_probe else url),
+                                                stage=ao3_request_stage(url),
                                                 transport=transport) from error
+                    if getattr(error, 'code', getattr(error, 'status_code', None)) == 403:
+                        raise
                     failures.append(_failure_summary(transport, error))
                     if isinstance(error, HTTPError):
                         error.close()

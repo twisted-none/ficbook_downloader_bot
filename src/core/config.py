@@ -49,6 +49,7 @@ class Settings:
     premium_queue_user_ids: frozenset[int]
     history_retention_days: int = 30
     telegram_test_mode: bool = False
+    ao3_browser_first: bool = False
 
 
 def load_settings() -> Settings:
@@ -127,6 +128,7 @@ def load_settings() -> Settings:
         premium_queue_user_ids=_parse_user_ids(os.getenv("PREMIUM_QUEUE_USER_IDS", "")),
         history_retention_days=history_retention_days(),
         telegram_test_mode=mode == '1',
+        ao3_browser_first=os.getenv('AO3_BROWSER_FIRST', '0').strip() == '1',
     )
 
 

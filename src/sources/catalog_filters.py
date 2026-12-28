@@ -263,6 +263,10 @@ def _public_response(url, host, params=(), *, post=False, referer=None):
     except (URLError, TimeoutError) as error:
         suffix = f' (HTTP {error.code})' if isinstance(error, HTTPError) else ''
         if isinstance(error, HTTPError):
+            if host == 'api.cdnlibs.org':
+                from src.sources.ranobelib import check_site_restriction
+                with error:
+                    check_site_restriction(error)
             limited = (AO3RateLimitError(error.headers or {}, stage='search', transport='http')
                        if error.code == 429 and host == 'archiveofourown.org' else None)
             error.close()
@@ -321,7 +325,8 @@ def catalog_options(key, field, query, entries, page=1):
             return _ao3_facets(field, query, entries, page)
         return _ao3_options_from_site(field, query, page)
     if key == 'wattpad':
-        term = entries.get('q', (Option(query, query),))[0].value
+        title = entries.get('q')
+        term = title[0].value if title else query
         raw = _public_response(f'https://www.wattpad.com/search/{quote(term, safe="")}/stories', 'www.wattpad.com')
         soup = BeautifulSoup(raw, 'lxml')
         matches = [Option(label, label) for item in soup.select('.tag-filter-container a[href]')

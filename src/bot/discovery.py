@@ -6,12 +6,13 @@ from secrets import token_urlsafe
 from aiogram import F
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
-from src.bot.ficbook_search import clear_form, register_ficbook_search, start_form
+from src.bot.ficbook_search import _run_catalog_preview, clear_form, register_ficbook_search, start_form
 from src.bot.sessions import ExpiringDict
 from src.bot.subscriptions import has_subscription
 from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, lookup_result, lookup_status, shorten_label
 from src.bot.author_watch import WATCH_AUTHOR_BUTTON, subscribe_author
-from src.core.download_queue import BATCH_LIMIT, QueueFullError
+from src.core.download_queue import AO3ReadPausedError, BATCH_LIMIT, QueueFullError
+from src.sources.ficbook_search import FicbookSearchError
 from src.core.limits import ResourceLimitError, run_worker
 from src.sources.catalog_filters import CATALOG_GROUPS
 from src.sources.discovery import DiscoveryError, SEARCH_SOURCES, WorkList, load_author, search_works
@@ -180,10 +181,11 @@ def register_discovery_handlers(router, download, download_batch):
                     work for work in origin.works if title.casefold() in work.title.casefold()), origin.complete)
             else:
                 status = await lookup_status(message, 'Ищу работы на площадке…')
-                works = await download_queues.run_preview(
+                works = await _run_catalog_preview(
+                    download_queues, session.source,
                     lambda: run_worker(search_works, source, title, session.filters), user_id=user_id)
             await _show(message, user_id, works, premium_only=True, status=status)
-        except (DiscoveryError, ResourceLimitError, QueueFullError) as error:
+        except (DiscoveryError, FicbookSearchError, ResourceLimitError, QueueFullError, AO3ReadPausedError) as error:
             await lookup_result(message, status, escape(str(error)))
 
     @router.callback_query(F.data.startswith('works:'))

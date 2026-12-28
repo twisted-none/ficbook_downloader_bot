@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import logging
 from time import monotonic
 from typing import TypeVar
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 
@@ -35,7 +35,7 @@ class ChatState:
 class LoopState:
     chats: OrderedDict[tuple[int, int], ChatState] = field(default_factory=OrderedDict)
     bot_next: dict[int, float] = field(default_factory=dict)
-    bot_pause: dict[int, float] = field(default_factory=dict)
+    uploads: WeakValueDictionary = field(default_factory=WeakValueDictionary)
     last_warning: dict[int, float] = field(default_factory=dict)
 
 
@@ -57,12 +57,15 @@ class TelegramDeliveryGate:
     def _state(self) -> LoopState:
         return self._loops.setdefault(asyncio.get_running_loop(), LoopState())
 
+    def upload_lock(self, bot_id: int, chat_id: int) -> asyncio.Lock:
+        return self._state().uploads.setdefault((bot_id, chat_id), asyncio.Lock())
+
     @property
     def tracked_chats(self) -> int:
         return len(self._state().chats)
 
     async def call(self, bot_id: int, chat_id: int, operation: Callable[[], Awaitable[T]],
-                   *, optional: bool = False, group: bool = False) -> T:
+                   *, optional: bool = False, group: bool = False, wait_for_cooldown: bool = False) -> T:
         state = self._state()
         key = (bot_id, chat_id)
         now = self.clock()
@@ -79,8 +82,6 @@ class TelegramDeliveryGate:
                 live_bots = {k[0] for k in state.chats}
                 state.bot_next = {k: v for k, v in state.bot_next.items()
                                   if k in live_bots or v > now}
-                state.bot_pause = {k: v for k, v in state.bot_pause.items()
-                                   if k in live_bots or v > now}
                 state.last_warning = {k: v for k, v in state.last_warning.items()
                                       if k in live_bots or v + 60 > now}
             state.chats[key] = ChatState()
@@ -91,17 +92,16 @@ class TelegramDeliveryGate:
             raise DeliveryDeferred(self.chat_interval)
         chat.users += 1
         try:
-            async with asyncio.timeout(self.max_wait if not optional else None):
+            async with asyncio.timeout(None if optional or wait_for_cooldown else self.max_wait):
                 async with chat.lock:
                     while True:
                         now = self.clock()
-                        delay = max(chat.next_send, state.bot_next.get(bot_id, 0),
-                                    state.bot_pause.get(bot_id, 0)) - now
+                        delay = max(chat.next_send, state.bot_next.get(bot_id, 0)) - now
                         if delay <= 0:
                             break
                         if optional:
                             raise DeliveryDeferred(delay)
-                        if now + delay > deadline:
+                        if not wait_for_cooldown and now + delay > deadline:
                             raise TelegramDeliveryError('Telegram delivery cooldown exceeds wait budget')
                         await self.sleep(delay)
                     interval = max(self.chat_interval, 3.1 if group else 0)
@@ -110,10 +110,9 @@ class TelegramDeliveryGate:
                     try:
                         return await operation()
                     except TelegramRetryAfter as exc:
-                        # Telegram does not identify the scope of a 429; pause this bot conservatively.
-                        state.bot_pause[bot_id] = max(state.bot_pause.get(bot_id, 0),
-                                                     self.clock() + float(exc.retry_after) + 1)
-                        self._warn(state, bot_id, type(exc).__name__)
+                        # RetryAfter has no scope. Keep global pacing, defer this chat.
+                        chat.next_send = max(chat.next_send, self.clock() + float(exc.retry_after) + 1)
+                        self._warn(state, bot_id, f'RetryAfter delay={exc.retry_after}s optional={optional}')
                         raise
                     except (TelegramNetworkError, TelegramServerError) as exc:
                         chat.next_send = max(chat.next_send, self.clock() + 3)
@@ -134,7 +133,8 @@ class TelegramDeliveryGate:
 telegram_delivery = TelegramDeliveryGate()
 
 
-async def deliver(message, operation: Callable[[], Awaitable[T]], *, optional: bool = False) -> T:
+async def deliver(message, operation: Callable[[], Awaitable[T]], *, optional: bool = False,
+                  wait_for_cooldown: bool = False) -> T:
     chat = getattr(message, 'chat', None)
     bot = getattr(message, 'bot', None)
     if chat is None or bot is None:
@@ -143,4 +143,5 @@ async def deliver(message, operation: Callable[[], Awaitable[T]], *, optional: b
     if not isinstance(bot_id, int):
         bot_id = id(bot)
     return await telegram_delivery.call(bot_id, chat.id, operation, optional=optional,
+                                        wait_for_cooldown=wait_for_cooldown,
                                         group=getattr(chat, 'type', 'private') in ('group', 'supergroup'))

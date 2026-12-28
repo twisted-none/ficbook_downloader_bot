@@ -77,7 +77,7 @@ class CloudflareTests(unittest.TestCase):
 
 
 class AO3ChallengeEntryTests(unittest.TestCase):
-    def test_all_work_navigation_stages_use_shared_guard(self):
+    def test_navigation_only_requests_needed_documents(self):
         import ast
         import contextlib
         import tempfile
@@ -89,10 +89,9 @@ class AO3ChallengeEntryTests(unittest.TestCase):
         tree = ast.parse(Path('browser/run.py').read_text(encoding='utf-8-sig'))
         nodes = [node for node in tree.body if isinstance(node, ast.ClassDef)
                  or isinstance(node, ast.FunctionDef) and node.name == 'run']
-        guard = Mock(status=200, challenged=False, retry_after='')
-        guard.wait.return_value = True
         page = MagicMock()
         page.main_frame = object()
+        page.title.return_value = 'Work | Archive of Our Own'
         page.evaluate.return_value = False
         page.locator.return_value.count.return_value = 1
         target = 'https://archiveofourown.org/downloads/123/work.html'
@@ -108,6 +107,7 @@ class AO3ChallengeEntryTests(unittest.TestCase):
             saved.write_text('<html>Complete work</html>')
             download = Mock(url=target, path=Mock(return_value=str(saved)))
             def navigate(url, **kwargs):
+                page.url = url
                 response = SimpleNamespace(status=200, headers={},
                     request=SimpleNamespace(is_navigation_request=lambda: True, frame=page.main_frame))
                 events['response'](response)
@@ -118,21 +118,21 @@ class AO3ChallengeEntryTests(unittest.TestCase):
             browser = MagicMock()
             browser.new_context.return_value.new_page.return_value = page
             manager = MagicMock()
-            manager.__enter__.return_value = browser
+            manager.__enter__.return_value.firefox.launch.return_value = browser
             scope = dict(time=time, native_transport=lambda: contextlib.nullcontext('proxy'),
-                         Camoufox=Mock(return_value=manager), DefaultAddons=[], CloudflareGuard=Mock(return_value=guard),
+                         sync_playwright=Mock(return_value=manager), closing=contextlib.closing,
                          allowed_url=lambda url: True, HOSTS={'archiveofourown.org', 'challenges.cloudflare.com'},
                          urlsplit=urlsplit, re=__import__('re'), Error=BrowserError, BrowserTimeout=BrowserError,
                          work_document=Mock(return_value='<main>Work</main>'), complete=Mock(return_value=False),
                          Path=Path, MAX_BYTES=10000)
             exec(compile(ast.Module(body=nodes, type_ignores=[]), 'ao3-browser-test', 'exec'), scope)
             result = scope['run']('123')
-            self.assertEqual([call.args[0] for call in guard.wait.call_args_list],
-                             ['full_work', 'html_export'])
-            guard.wait.reset_mock()
+            origin = 'https://archiveofourown.org/works/123?view_adult=true'
+            full = origin + '&view_full_work=true'
+            self.assertEqual([call.args[0] for call in page.goto.call_args_list], [full, target])
+            page.goto.reset_mock()
             scope['work_document'].side_effect = ['', '<main>Work</main>']
             fallback = scope['run']('123')
             self.assertEqual(fallback, result)
         self.assertEqual(result['download'], '<html>Complete work</html>')
-        self.assertEqual([call.args[0] for call in guard.wait.call_args_list],
-                         ['full_work', 'work_page', 'html_export'])
+        self.assertEqual([call.args[0] for call in page.goto.call_args_list], [full, origin, target])
