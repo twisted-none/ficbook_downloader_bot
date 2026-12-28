@@ -26,7 +26,7 @@ WELCOME_TEXT = "\n".join(
     [
         "✨ <b>Привет! Я помогу сохранить фанфик в удобный файл.</b>",
         "",
-        "📚 Сейчас доступны Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб (zahleb.me) и бесплатные книги Litnet.",
+        "📚 Сейчас доступны Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, RanobeHub, Ranobe.me, Взахлёб (zahleb.me) и бесплатные книги Litnet.",
         "💳 Платные книги Litnet бот не скачивает.",
         "Я скачаю фанфик и отправлю его в выбранных форматах.",
         "🖼 Если включены обложки, добавлю их в поддерживаемые форматы.",

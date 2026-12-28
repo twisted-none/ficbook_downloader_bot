@@ -1062,10 +1062,17 @@ async def on_broadcast_text(message: Message, admin_chat_id: int | None, user_st
 
 
 async def _download_found_work(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work):
+    original = getattr(work, 'original', '')
+    if original:
+        job = _jobs.get(original)
+        if (not job or job.user_id != message.from_user.id or job.chat_id != message.chat.id
+                or job.cancel_requested or site_key(job.key[2]) != 'ranobelib.me'):
+            await message.answer('Исходная заявка уже закрыта. Для новой загрузки отправь ссылку на книгу.')
+            return False
     settings = await _get_user_download_settings(analytics, message.from_user.id)
-    await _process_download(message, client, admin_id, alert_bot, analytics, queues, work.url, settings.formats,
+    return await _process_download(message, client, admin_id, alert_bot, analytics, queues, work.url, settings.formats,
                             priority_ids, cover_enabled=settings.cover_enabled, opening_page=settings.opening_page,
-                            known_title=work.title)
+                            known_title=work.title, original=original)
 
 
 register_author_watch(router, _download_found_work)
@@ -1213,7 +1220,7 @@ async def on_link(
     url = extract_download_url(message.text or "")
     if not url:
         await message.answer(
-            "Нужна ссылка на Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб (zahleb.me) или Litnet.",
+            "Нужна ссылка на Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, RanobeHub, Ranobe.me, Взахлёб (zahleb.me) или Litnet.",
             reply_markup=_main_keyboard_for_message(message, admin_chat_id),
         )
         return
@@ -1273,7 +1280,7 @@ async def _download_link_with_settings(message, ficbook_client, admin_chat_id, a
                 opening_page=opening_page,
             )
         saved = getattr(download_queues, 'saved_jobs', None)
-        if saved is not None and (saved.paused or site_key(url) == 'archiveofourown.org'):
+        if saved is not None and (saved.paused or site_key(url) in {'archiveofourown.org', 'ranobelib.me'}):
             await _run_tracked(message, url, formats, cover_enabled, None, 'preview', initial_status,
                                preview, saved_jobs=saved, opening_page=opening_page)
         else:
@@ -1377,6 +1384,11 @@ async def _prepare_chapter_prompt(
     progress = ProgressMessage(status)
     try:
         queues = download_queues or DownloadQueuePool()
+        alternative = (message, url) if site_key(url) == 'ranobelib.me' else None
+        if alternative and queues.ranobelib_retry_at > monotonic():
+            from src.bot.discovery import offer_hub
+            await offer_hub(*alternative)
+            alternative = None
         async def preview_job():
             job = current_job.get()
             if job is not None:
@@ -1392,6 +1404,7 @@ async def _prepare_chapter_prompt(
                                                        notify=(alert_bot or message.bot, admin_chat_id))
                     if site_key(url) == 'ranobelib.me':
                         return await _run_site_request(queues, fetch_preview, progress, formats, ao3=False,
+                                                       alternative=alternative,
                                                        notify=(alert_bot or message.bot, admin_chat_id))
                     return await fetch_preview()
                 except AO3SiteUnavailableError:
@@ -1483,6 +1496,7 @@ async def _run_tracked(
     retry_collection: FicbookCollection | None = None,
     opening_page: str = 'default',
     collection_retry_token: str | None = None,
+    original: str = '',
 ) -> bool | None:
     user_id = message.from_user.id if message.from_user else message.chat.id
     key = download_key(user_id, message.chat.id, url, formats, cover_enabled, chapter_numbers, opening_page)
@@ -1537,6 +1551,8 @@ async def _run_tracked(
                            'message_id': True, 'date': True, 'message_thread_id': True, 'is_topic_message': True,
                            'chat': {'id', 'type'}, 'from_user': {'id', 'is_bot', 'first_name', 'last_name', 'username'},
                        }))
+        if original:
+            payload['alternative_for'] = original
         if retry_collection is not None:
             payload['collection'] = {'title': retry_collection.title, 'urls': retry_collection.urls}
         if redelivery is not None:
@@ -1596,6 +1612,22 @@ async def _run_tracked(
     job.task = asyncio.create_task(execute())
     try:
         result = await job.task
+        original = entry.payload.get('alternative_for', original) if entry else original
+        if result is True and original and site_key(url) in {'ranobe.me', 'ranobehub.org'}:
+            source = _jobs.get(original)
+            if source and site_key(source.key[2]) == 'ranobelib.me':
+                if _jobs.cancel(original, user_id, message.chat.id):
+                    source.replaced_by_alternative = True
+                    if saved_jobs and source.saved:
+                        saved_jobs.finish(source.saved)
+            elif not source and saved_jobs:
+                for pending in list(saved_jobs.entries.values()):
+                    data = pending.payload
+                    if (data['token'] == original and site_key(data['url']) == 'ranobelib.me'
+                            and data['message']['chat']['id'] == message.chat.id
+                            and data['message']['from_user']['id'] == user_id):
+                        saved_jobs.finish(pending)
+                        break
         if entry is not None and not (redelivery and redelivery.alert and redelivery.alert.get('queued')):
             if not entry.payload.get('follow'):
                 saved_jobs.finish(entry)
@@ -1608,6 +1640,8 @@ async def _run_tracked(
         if entry is not None:
             saved_jobs.finish(entry)
         text = ('Сборник остановлен.\n' + job.text if kind == 'collection' else 'Загрузка отменена.')
+        if job.replaced_by_alternative:
+            text = 'Книга отправлена с другой площадки. Заявка RanobeLIB снята с очереди.'
         if redelivery is not None:
             redelivery.failure = 'Повторная загрузка отменена.'
         else:
@@ -1975,6 +2009,7 @@ async def _process_download(
     chapter_numbers: set[int] | None = None, raise_forbidden: bool = False,
     initial_status: Message | None = None,
     known_title: str = '',
+    original: str = '',
     redelivery: Redelivery | None = None,
     opening_page: str = 'default',
 ) -> bool | None:
@@ -1988,6 +2023,7 @@ async def _process_download(
         ),
         redelivery=redelivery,
         saved_jobs=getattr(download_queues, 'saved_jobs', None),
+        original=original,
         opening_page=opening_page,
     )
 
@@ -2115,6 +2151,13 @@ async def _process_download_impl(
                 shared = download_queues.join_work(share_key)
         download_id = await _start_download(analytics_store, message, url)
         attempted_slots: set[int] = set()
+        work_retries = iter((60, 300))
+        alternative = ((message, url) if assignment.key == 'ranobelib.me'
+                       and not (redelivery or grouped or follow) else None)
+        if alternative and download_queues.ranobelib_retry_at > monotonic():
+            from src.bot.discovery import offer_hub
+            await offer_hub(*alternative)
+            alternative = None
         failover = False
         while True:
             current = assignment
@@ -2207,6 +2250,8 @@ async def _process_download_impl(
                                 story = await _run_site_request(
                                     download_queues, fetch_story, active_progress, formats,
                                     state=progress_state, ao3=current.key == 'archiveofourown.org',
+                                    work_retries=work_retries,
+                                    alternative=alternative,
                                     notify=(alert_bot or message.bot, admin_chat_id),
                                 )
                                 if shared is not None:
@@ -2342,6 +2387,21 @@ async def _process_download_impl(
                     admin_retry=bool(redelivery and redelivery.alert and redelivery.alert.get('queued')),
                 )
                 break
+            except _RetryAO3Work as retry:
+                # The scheduler has released the site ticket. Other books can start now.
+                if root_job is not None:
+                    root_job.started = False
+                    root_job.phase = 'queued'
+                retry_id = restoring_job.get() if redelivery is not None else None
+                try:
+                    if retry_id and saved is not None and saved.resume_pending:
+                        saved.sleeping_retries.add(retry_id)
+                        saved.resume_pending()
+                    await _site_wait(asyncio.sleep(retry.delay))
+                finally:
+                    if retry_id and saved is not None:
+                        saved.sleeping_retries.discard(retry_id)
+                continue
             except (FicbookRateLimitError, FicbookLoginError) as exc:
                 if current.ficbook_slot is None:
                     raise
@@ -2560,7 +2620,13 @@ async def _report_site_delay(queues, site, notify):
     return elapsed
 
 
-async def _run_site_request(queues, operation, progress, formats, *, ao3, state=None, notify=None):
+class _RetryAO3Work(Exception):
+    def __init__(self, delay):
+        self.delay = delay
+
+
+async def _run_site_request(queues, operation, progress, formats, *, ao3, state=None, notify=None,
+                            work_retries=None, alternative=None):
     from src.sources.ao3_browser import BrowserTransientError
     from src.sources.ao3_http import is_transient_ao3_error
 
@@ -2574,7 +2640,7 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
     async def show_wait(text):
         await progress.start_phase(state.with_identity(text) if state else text, thread_updates=False)
 
-    retries = iter((60, 300))
+    retries = work_retries if work_retries is not None else iter((60, 300))
     acquired = False
 
     def remaining():
@@ -2598,6 +2664,10 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
             await _site_wait(wait_turn())
         while True:
             while remaining() > 0:
+                if not ao3 and alternative:
+                    from src.bot.discovery import offer_hub
+                    await offer_hub(*alternative)
+                    alternative = None
                 elapsed = await _report_site_delay(queues, site, notify)
                 delay = remaining()
                 if delay <= 0:
@@ -2646,8 +2716,13 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
                 logger.warning('ao3_temporary_failure cause=%s retry_seconds=%d', type(cause).__name__, pause)
                 text = f'Соединение с AO3 прервалось. Заявка в очереди. Повторю через {pause // 60} мин.'
                 await progress.start_phase(state.with_identity(text) if state else text, thread_updates=False)
+                if work_retries is not None:
+                    raise _RetryAO3Work(pause) from error
+                acquired = False
+                lock.release()
                 with suspend_deadline():
                     await _site_wait(asyncio.sleep(pause))
+                    await _site_wait(wait_turn())
                 continue
             queues.outage_started.pop(site, None)
             queues.outage_reported.discard(site)
@@ -2966,6 +3041,7 @@ async def run_bot(settings: Settings) -> None:
                 restore_tasks[entry.id] = asyncio.create_task(restore(entry))
 
     dispatcher['restore_downloads'] = restore_downloads
+    saved.resume_pending = restore_downloads
     dispatcher['keyboard_refresh'] = keyboard_refresh
     dispatcher.message.outer_middleware(keyboard_refresh.incoming)
     dispatcher.callback_query.outer_middleware(keyboard_refresh.incoming)

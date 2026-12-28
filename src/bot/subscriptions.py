@@ -86,7 +86,7 @@ def register_subscription_handlers(router):
         text = ('⭐ <b>Подписка</b>\n\n'
                 '50 ⭐ за 30 дней с автопродлением.\n'
                 '⚡ Приоритет в очереди скачивания.\n'
-                '🔎 Поиск с фильтрами на Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб и Litnet.\n'
+                '🔎 Поиск на Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, RanobeHub, Ranobe.me, Взахлёб и Litnet.\n'
                 '📚 Поиск по работам автора на Ficbook.\n'
                 '💾 Сохранение наборов поисковых фильтров.\n'
                 '🔔 Отслеживание работ — получай новые главы или всю работу после завершения.\n'

@@ -1,3 +1,5 @@
+import asyncio
+from itertools import zip_longest
 from dataclasses import dataclass, field
 from html import escape
 import logging
@@ -8,6 +10,9 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPrevie
 
 from src.bot.ficbook_search import _run_catalog_preview, clear_form, register_ficbook_search, start_form
 from src.bot.sessions import ExpiringDict
+from src.bot.jobs import current_job
+from src.sources.registry import site_display_name
+from src.sources.discovery import WorkResult
 from src.bot.subscriptions import has_subscription
 from src.bot.presentation import NEXT_PAGE, PREVIOUS_PAGE, lookup_result, lookup_status, shorten_label
 from src.bot.author_watch import WATCH_AUTHOR_BUTTON, subscribe_author
@@ -38,6 +43,7 @@ class ResultsView:
     works: WorkList
     author: bool
     premium_only: bool
+    choosing: bool = False
 
 
 def _markup(rows):
@@ -57,8 +63,9 @@ def _page(view, token, page, premium):
         text = 'Скачать все работы' if works.complete and len(works.works) <= BATCH_LIMIT else 'Скачать первые 25 работ'
         rows.append([InlineKeyboardButton(text=text, callback_data=f'works:{token}:all:0')])
     for index, work in enumerate(visible, start):
-        lines.append(f'{index + 1}. <a href="{escape(work.url, quote=True)}">{escape(work.title)}</a>')
-        rows.append([InlineKeyboardButton(text=shorten_label(work.title), callback_data=f'works:{token}:get:{index}')])
+        label = (site_display_name(work.url) + ' · ' if work.original else '') + work.title
+        lines.append(f'{index + 1}. <a href="{escape(work.url, quote=True)}">{escape(label)}</a>')
+        rows.append([InlineKeyboardButton(text=shorten_label(label), callback_data=f'works:{token}:get:{index}')])
     arrows = []
     if page:
         arrows.append(InlineKeyboardButton(text=PREVIOUS_PAGE, callback_data=f'works:{token}:page:{page - 1}'))
@@ -79,6 +86,35 @@ async def _show(message, user_id, works, *, author=False, premium=False, premium
     text, markup = _page(view, token, 0, premium)
     await lookup_result(message, status, text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
     _views[token] = view
+
+
+async def offer_hub(message, url):
+    from src.sources.registry import normalize_url
+    from src.sources import ranobehub, ranobeme
+    query = normalize_url(url).partition('--')[2].replace('-', ' ').replace('_', ' ').strip()
+    if not query or not message.from_user or message.chat.id != message.from_user.id:
+        return
+    try:
+        async def lookup(source):
+            try:
+                async with asyncio.timeout(20):
+                    return await run_worker(source.search, query)
+            except Exception as error:
+                logger.warning('alternative_lookup_failed site=%s cause=%s', source.BASE, type(error).__name__)
+                return WorkList('', '', (), False)
+
+        job = current_job.get()
+        hub, me = await asyncio.gather(lookup(ranobehub), lookup(ranobeme))
+        works = tuple(WorkResult(item.title, item.url, job.token if job else '')
+                      for pair in zip_longest(hub.works, me.works) for item in pair if item)
+        if works:
+            title = (f'RanobeLIB сейчас недоступен. Возможные совпадения по запросу «{query[:100]}». '
+                     'Перевод и номера глав могут отличаться. Выбери книгу для скачивания целиком. '
+                     'После успешной отправки сниму исходную заявку с очереди.')
+            await _show(message, message.from_user.id, WorkList(title, url, works, hub.complete and me.complete))
+    except Exception as error:
+        # Optional lookup and Telegram delivery must not discard a queued RanobeLIB job.
+        logging.getLogger(__name__).warning('hub_alternative_failed cause=%s', type(error).__name__)
 
 
 async def show_author(message, url, analytics_store, queues):
@@ -230,6 +266,15 @@ def register_discovery_handlers(router, download, download_batch):
                     download_queues, premium_queue_user_ids)
             if operation == 'all':
                 await download_batch(*args, work_list=view.works)
+            elif view.works.works[index].original:
+                if view.choosing:
+                    return
+                view.choosing = True
+                try:
+                    if await download(*args, work=view.works.works[index]):
+                        _views.pop(token, None)
+                finally:
+                    view.choosing = False
             else:
                 await download(*args, work=view.works.works[index])
         else:

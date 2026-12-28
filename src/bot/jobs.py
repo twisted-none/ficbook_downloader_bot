@@ -34,6 +34,7 @@ class ActiveJob:
     kind: str
     task: asyncio.Task | None = None
     cancel_requested: bool = False
+    replaced_by_alternative: bool = False
     cancel_allowed: bool = True
     text: str = 'Подготавливаю загрузку...'
     saved: SavedDownload | None = None

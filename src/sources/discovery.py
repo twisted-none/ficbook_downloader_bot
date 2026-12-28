@@ -42,6 +42,7 @@ class FicbookSearchChallenge(DiscoveryError):
 class WorkResult:
     title: str
     url: str
+    original: str = ''
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,10 @@ class SearchSource:
 
 
 SEARCH_SOURCES = {
+    'ranobeme': SearchSource('Ranobe.me', 'https://ranobe.me/index.php', 'q',
+                             re.compile(r'/ranobe[0-9]+'), 'a[href^="/ranobe"]'),
+    'ranobehub': SearchSource('RanobeHub', 'https://ranobehub.org/ranobe', 'q',
+                              re.compile(r'/ranobe/[0-9]+-[\w-]+'), 'a[href^="/ranobe/"]'),
     'ficbook': SearchSource('Ficbook', 'https://ficbook.net/find', 'title', _FICBOOK_WORK, _WORK_SELECTORS),
     'ao3': SearchSource('AO3', 'https://archiveofourown.org/works/search', 'work_search[title]',
                         re.compile(r'/works/[0-9]+/?'), 'li.work.blurb h4.heading a[href]',
@@ -390,6 +395,16 @@ def load_author(url: str) -> WorkList:
 
 @bounded_operation
 def search_works(source: SearchSource, title: str, filters: dict[str, str] | FicbookSearch | list[tuple[str, str]]) -> WorkList:
+    if source is SEARCH_SOURCES['ranobeme']:
+        from src.sources.ranobeme import search
+        if not title.strip():
+            raise DiscoveryError('Введи название книги Ranobe.me.')
+        return search(title)
+    if source is SEARCH_SOURCES['ranobehub']:
+        from src.sources.ranobehub import search
+        if not title.strip():
+            raise DiscoveryError('Введи название книги RanobeHub.')
+        return search(title)
     base_url = source.url
     native = isinstance(filters, list)
     ficbook = isinstance(filters, FicbookSearch)

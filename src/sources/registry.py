@@ -12,6 +12,8 @@ SUPPORTED_HOST_MARKERS = (
     "hogwartsnet.ru",
     "litnet.com",
     "ranobelib.me",
+    "ranobehub.org",
+    "ranobe.me",
     "zahleb.me",
 )
 
@@ -36,6 +38,9 @@ def _story_parts(url: str) -> SplitResult:
             or parts.port not in {None, 443 if parts.scheme == 'https' else 80}):
         raise ValueError('Invalid story URL')
     return parts
+
+
+HUB_PATH = re.compile(r'(/ranobe/[1-9][0-9]{0,14}-[a-zA-Z0-9_-]{1,240})(?:/chapter/[1-9][0-9]{0,14})?/?')
 
 
 def normalize_zahleb_url(url: str) -> str:
@@ -79,8 +84,21 @@ def extract_url(text: str) -> str | None:
     return None
 
 
+RANOBEME_PATH = re.compile(r'(/ranobe[1-9][0-9]{0,14})(?:/[0-9]{1,12})?/?')
+
+
 def normalize_url(url: str) -> str:
     parts = _story_parts(url)
+    if parts.hostname.removeprefix('www.') == 'ranobe.me':
+        match = RANOBEME_PATH.fullmatch(parts.path)
+        if not match:
+            raise ValueError('Invalid Ranobe.me URL')
+        return 'https://ranobe.me' + match[1]
+    if parts.hostname.removeprefix('www.') == 'ranobehub.org':
+        match = HUB_PATH.fullmatch(parts.path)
+        if not match:
+            raise ValueError('Invalid RanobeHub URL')
+        return 'https://ranobehub.org' + match[1]
     if parts.hostname in ZAHLEB_HOSTS:
         return normalize_zahleb_url(url)
     if parts.hostname in FIKBOOKS_HOSTS:
@@ -142,6 +160,10 @@ def is_supported_story_url(url: str) -> bool:
     except ValueError:
         return False
     host = parts.hostname.removeprefix('www.')
+    if host == 'ranobehub.org':
+        return bool(HUB_PATH.fullmatch(parts.path))
+    if host == 'ranobe.me':
+        return bool(RANOBEME_PATH.fullmatch(parts.path))
     if parts.hostname in ZAHLEB_HOSTS:
         try:
             normalize_zahleb_url(value)
@@ -223,6 +245,8 @@ def site_display_name(url: str) -> str:
         "hogwartsnet.ru": "Hogwartsnet",
         "litnet.com": "Litnet",
         "ranobelib.me": "RanobeLIB",
+        "ranobehub.org": "RanobeHub",
+        "ranobe.me": "Ranobe.me",
         "zahleb.me": "Взахлёб",
     }
     return labels.get(site, site or "Сайт")

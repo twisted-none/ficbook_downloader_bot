@@ -97,10 +97,15 @@ class QueuedAlertTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OverflowError):
             reopened.add({'url': 'https://ficbook.net/readfic/124'})
         first = list(reopened.restore_candidates({ordinary.id}, set()))
-        self.assertEqual({entry.payload['url'] for entry in first}, {ao3 + '1', hogwarts, ranobe})
+        # Concurrent claims may finish out of order. Restore in actual saved order.
+        ordered = [item for item in reopened.entries.values() if item.payload['url'].startswith(ao3)]
+        self.assertEqual({entry.payload['url'] for entry in first}, {ordered[0].payload['url'], hogwarts, ranobe})
         ao3_entry = next(entry for entry in first if entry.payload['url'].startswith(ao3))
         next_jobs = list(reopened.restore_candidates({ordinary.id, ao3_entry.id}, set()))
         self.assertEqual({entry.payload['url'] for entry in next_jobs}, {hogwarts, ranobe})
+        reopened.sleeping_retries.add(ao3_entry.id)
+        resumed = list(reopened.restore_candidates({ordinary.id, ao3_entry.id}, set()))
+        self.assertEqual([item.id for item in resumed if item.payload['url'].startswith(ao3)], [ordered[1].id])
 
     async def test_save_failure_keeps_original_alert(self):
         with patch.object(self.saved, 'add', side_effect=RuntimeError('disk full')):

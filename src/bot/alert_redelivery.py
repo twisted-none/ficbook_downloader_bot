@@ -16,7 +16,7 @@ from aiogram.types import CallbackQuery, Chat, InlineKeyboardButton, InlineKeybo
 from aiogram.utils.text_decorations import html_decoration
 
 from src.bot.telegram_delivery import TelegramDeliveryError, deliver
-from src.sources.ficbook import MissingWorkError
+from src.sources.ficbook import MissingWorkError, FicbookPaidContentError
 from src.storage.alert_retries import AlertRetry, AlertRetryStore
 from src.bot.alert_relay import PREFIX as CARD_RETRY_PREFIX, relay_card_retry
 from src.core.retry_logging import log_retry
@@ -337,7 +337,7 @@ class AlertRedelivery:
             if delivery.deferred:
                 if not queued:
                     await self._status(message, token, 'Задание сохранено. Повторится после /resume.', busy=True)
-            elif isinstance(delivery.error, MissingWorkError):
+            elif isinstance(delivery.error, (MissingWorkError, FicbookPaidContentError)):
                 try:
                     await deliver(target, lambda: target.answer(
                         f"{request.url}\n{delivery.error.user_message}", parse_mode=None,

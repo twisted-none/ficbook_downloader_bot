@@ -75,7 +75,8 @@ class SiteRecoveryTests(unittest.IsolatedAsyncioTestCase):
             async def wait(delay):
                 clock[0] += delay
                 self.assertAlmostEqual(delay, 60 if ao3 else 900, delta=2)
-                self.assertEqual(queues.ao3_request_lock.locked(), ao3)
+                # An incomplete individual work must not block unrelated AO3 requests.
+                self.assertFalse(queues.ao3_request_lock.locked())
                 self.assertEqual(queues.ranobelib_request_lock.locked(), not ao3)
             with (patch.object(app, 'asyncio', SimpleNamespace(sleep=wait, wait_for=asyncio.wait_for)),
                   patch.object(app, 'monotonic', side_effect=lambda: clock[0])):

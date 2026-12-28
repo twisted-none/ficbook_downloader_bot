@@ -37,6 +37,8 @@ class DownloadJobs:
         self.capacity = capacity
         self.collection_capacity = collection_capacity
         self._collection_users: set[int] = set()
+        self.sleeping_retries: set[int] = set()
+        self.resume_pending = None
         self._collection_changed = asyncio.Condition()
         with self.db:
             self.db.execute('''CREATE TABLE IF NOT EXISTS downloads (
@@ -166,7 +168,8 @@ class DownloadJobs:
         if self.paused and not self.cutoff:
             return
         retry_sites = {site_key(self.entries[entry_id].payload['url']) for entry_id in running
-                       if entry_id in self.entries and self.entries[entry_id].payload.get('alert')}
+                       if entry_id not in self.sleeping_retries and entry_id in self.entries
+                       and self.entries[entry_id].payload.get('alert')}
         for entry in self.entries.values():
             if entry.id in running or entry.id in failed:
                 continue
