@@ -14,6 +14,7 @@ from time import monotonic, time
 from threading import Lock
 from typing import Any, TypeVar
 
+from src.core.retry_rounds import RetryRounds, STEPS, next_delay
 from src.core.site_recovery import SiteRecovery
 from src.core.models import Story
 from src.sources.ao3_status import AO3RateLimitError
@@ -26,10 +27,7 @@ REGULAR_PRIORITY = 0
 FAILOVER_PRIORITY = 1
 PREMIUM_PRIORITY = 2
 BATCH_LIMIT = 25
-AO3_INITIAL_COOLDOWN = 300
-AO3_MAX_FALLBACK_COOLDOWN = 21600
-RANOBE_INITIAL_COOLDOWN = 900
-RANOBE_MAX_COOLDOWN = 21600
+AO3_INITIAL_COOLDOWN = RANOBE_INITIAL_COOLDOWN = STEPS[0]
 logger = logging.getLogger(__name__)
 QueueCallback = Callable[["QueueEstimate"], Awaitable[None]]
 StartedCallback = Callable[[], Awaitable[None]]
@@ -62,6 +60,7 @@ class _Ticket:
     continuation: bool = False
     ready: bool = False
     holds_active_slot: bool = False
+    fresh: bool = False
 
 
 @asynccontextmanager
@@ -137,7 +136,11 @@ class SiteScheduler:
         return next(ticket for ticket in waiting if ticket.user == chosen)
 
     def next_ticket(self) -> _Ticket | None:
-        ready = self._tier([item for item in self.waiting if item.ready])
+        available = [item for item in self.waiting if item.ready]
+        fresh = [item for item in available if item.fresh]
+        if fresh:
+            return max(fresh, key=lambda item: item.priority)
+        ready = self._tier(available)
         limit = self._turn_limit(ready)
         ticket = self._pick(ready, self.last_user, self.streak, self.served,
                             self.round_users, self.round_open, limit)
@@ -160,6 +163,9 @@ class SiteScheduler:
 
     def start(self, ticket: _Ticket) -> None:
         self.waiting.remove(ticket)
+        # Only arrivals during this download may jump the existing backlog.
+        for waiting in self.waiting:
+            waiting.fresh = False
         self.active[ticket.token] = monotonic()
         if ticket.user != self.last_user:
             if self.last_user is not None:
@@ -177,7 +183,10 @@ class SiteScheduler:
 
     def ordered(self) -> list[object]:
         groups: dict[object, deque[_Ticket]] = {}
+        fresh = sorted((t for t in self.waiting if t.fresh), key=lambda t: -t.priority)
         for ticket in self.waiting:
+            if ticket.fresh:
+                continue
             groups.setdefault(ticket.user, deque()).append(ticket)
         representatives = {
             user: _Ticket(tickets[0].queue, tickets[0].token, user,
@@ -186,7 +195,7 @@ class SiteScheduler:
         }
         user, streak, served = self.last_user, self.streak, set(self.served)
         round_users, round_open = set(self.round_users), self.round_open
-        result = []
+        result = [ticket.token for ticket in fresh]
         while groups:
             eligible = self._tier(list(representatives.values()))
             limit = self._turn_limit(eligible)
@@ -253,6 +262,7 @@ class DownloadQueue:
         continuation: bool = False,
         on_completed: Callable[[T], Awaitable[None]] | None = None,
         admin_retry: bool = False,
+        fresh: bool = False,
     ) -> T:
         token = object()
         level = PREMIUM_PRIORITY if priority else REGULAR_PRIORITY
@@ -263,7 +273,8 @@ class DownloadQueue:
                 raise QueueFullError("Download queue is full")
             self._capacity.jobs += not admin_retry
             self._waiting.add(token)
-            ticket = _Ticket(self, token, user_id if user_id is not None else token, level, continuation)
+            ticket = _Ticket(self, token, user_id if user_id is not None else token, level, continuation,
+                             fresh=fresh and bool(self._scheduler.active))
             self._scheduler.waiting.append(ticket)
             estimate = self._queue_estimate_for(token)
             self._condition.notify_all()
@@ -431,6 +442,9 @@ class DownloadQueuePool:
         self._site_state_lock = Lock()
         self._unavailable_sites: set[str] = set()
         self.ao3_recovery = SiteRecovery(interval=300)
+        self.rounds = {key: RetryRounds(key) for key in ('archiveofourown.org', 'ranobelib.me')}
+        self.reset_event = asyncio.Event()
+        self.explicit_pauses = set()
         self.ao3_request_lock = asyncio.Lock()
         self.ranobelib_request_lock = asyncio.Lock()
         self.ranobelib_retry_at = 0.0
@@ -508,15 +522,39 @@ class DownloadQueuePool:
         queue = DownloadQueue(scheduler=self._preview_scheduler)
         return await queue.run(job, user_id=user_id)
 
+    def reset_waits(self):
+        protected = []
+        for key, deadline, clear in (
+            ('archiveofourown.org', self.ao3_retry_at, self.clear_ao3_rate_limit),
+            ('ranobelib.me', self.ranobelib_retry_at, self.clear_ranobelib_pause),
+        ):
+            if key in self.explicit_pauses and deadline > monotonic():
+                protected.append(key)
+            else:
+                clear()
+            self.rounds[key].reset()
+        self.ao3_next_download = 0
+        self.reset_event.set()
+        self.reset_event = asyncio.Event()
+        self.ao3_recovery.wake()
+        return protected
+
     def restore_site_pauses(self, saved: DownloadJobs) -> None:
         # Persist wall-clock expiry only. Live scheduling always uses a monotonic clock.
         self.saved_jobs = saved
+        for cycle in self.rounds.values():
+            cycle.restore(saved)
         wall, now = time(), monotonic()
         for site, expiry, delay, reason in saved.site_pauses():
             if expiry < wall - 86400:
                 saved.save_site_pause(site, 0, 0, '')
                 continue
             deadline = now + max(0, expiry - wall)
+            if reason == 'retry-after':
+                self.explicit_pauses.add(site)
+            else:
+                deadline = min(deadline, now + STEPS[-1])
+            delay = min(delay, STEPS[-1])
             if site == 'archiveofourown.org':
                 self.ao3_retry_at = deadline
                 self._ao3_fallback_cooldown = delay
@@ -526,6 +564,10 @@ class DownloadQueuePool:
                 self.ranobelib_api_down = reason == 'api'
 
     def _persist_pause(self, site, seconds, delay, reason):
+        if reason == 'retry-after':
+            self.explicit_pauses.add(site)
+        else:
+            self.explicit_pauses.discard(site)
         if isinstance(self.saved_jobs, DownloadJobs):
             try:
                 self.saved_jobs.save_site_pause(site, time() + seconds if seconds else 0, delay, reason)
@@ -543,8 +585,10 @@ class DownloadQueuePool:
         delay = (error.__cause__.retry_after if limited else None) or self._ranobe_delay
         self.ranobelib_retry_at = now + delay
         # A short API outage is distinct from an explicit denial for the server.
-        self._ranobe_delay = min(delay * 2, 3600 if api_down else RANOBE_MAX_COOLDOWN)
+        self._ranobe_delay = next_delay(self._ranobe_delay)
         reason = 'api' if api_down else '429' if limited else 'access'
+        if limited and error.__cause__.retry_after:
+            reason = 'retry-after'
         self._persist_pause('ranobelib.me', delay, self._ranobe_delay, reason)
         logger.warning('ranobelib_pause cause=%s retry_seconds=%d', reason, ceil(delay))
 
@@ -572,11 +616,12 @@ class DownloadQueuePool:
         delay = retry_after
         if delay is None:
             delay = self._ao3_fallback_cooldown
-            self._ao3_fallback_cooldown = min(delay * 2, AO3_MAX_FALLBACK_COOLDOWN)
+            self._ao3_fallback_cooldown = next_delay(delay)
         start = monotonic() if now is None else now
         self.ao3_retry_at = max(self.ao3_retry_at, start + max(1, delay))
         seconds = ceil(self.ao3_retry_at - start)
-        self._persist_pause('archiveofourown.org', seconds, self._ao3_fallback_cooldown, '429')
+        self._persist_pause('archiveofourown.org', seconds, self._ao3_fallback_cooldown,
+                            'retry-after' if retry_after is not None else '429')
         logger.warning('ao3_rate_limit cooldown_seconds=%s retry_after_present=%s', seconds, retry_after is not None)
         return seconds
 

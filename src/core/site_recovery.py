@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 from src.core.limits import suspend_deadline
+from src.core.retry_rounds import interruptible
 
 logger = logging.getLogger(__name__)
 
@@ -14,10 +15,15 @@ class SiteRecovery:
         self.sleep = sleep or asyncio.sleep
         self.task = None
         self.waiters = 0
+        self.event = asyncio.Event()
+
+    def wake(self):
+        self.event.set()
+        self.event = asyncio.Event()
 
     async def _poll(self, probe):
         while True:
-            await self.sleep(self.interval)
+            await interruptible(self.event, self.interval, self.sleep)
             try:
                 if await probe():
                     return

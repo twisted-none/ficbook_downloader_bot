@@ -45,6 +45,9 @@ class DownloadJobs:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
                 payload TEXT NOT NULL, checkpoint TEXT NOT NULL DEFAULT '{}')''')
             self.db.execute('CREATE TABLE IF NOT EXISTS paused (bot_id INTEGER PRIMARY KEY)')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS retry_rounds (
+                bot_id INTEGER NOT NULL, site TEXT NOT NULL, state TEXT NOT NULL,
+                PRIMARY KEY (bot_id, site))''')
             self.db.execute('''CREATE TABLE IF NOT EXISTS site_pauses (
                 bot_id INTEGER NOT NULL, site TEXT NOT NULL, retry_at REAL NOT NULL,
                 next_delay INTEGER NOT NULL, reason TEXT NOT NULL,
@@ -61,6 +64,19 @@ class DownloadJobs:
         self.cutoff = 0
         self.generation = 0
         self.deferred: set[int] = set()
+
+    def load_round(self, site):
+        row = self.db.execute('SELECT state FROM retry_rounds WHERE bot_id=? AND site=?',
+                              (self.bot_id, site)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_round(self, site, state):
+        with self.db:
+            if state is None:
+                self.db.execute('DELETE FROM retry_rounds WHERE bot_id=? AND site=?', (self.bot_id, site))
+            else:
+                self.db.execute('INSERT OR REPLACE INTO retry_rounds VALUES (?, ?, ?)',
+                                (self.bot_id, site, json.dumps(state)))
 
     def site_pauses(self):
         return self.db.execute('SELECT site, retry_at, next_delay, reason FROM site_pauses WHERE bot_id = ?',
@@ -164,7 +180,7 @@ class DownloadJobs:
         self.cutoff = 0
         self.deferred.clear()
 
-    def restore_candidates(self, running, failed):
+    def restore_candidates(self, running, failed, *, parallel_sites=()):
         if self.paused and not self.cutoff:
             return
         retry_sites = {site_key(self.entries[entry_id].payload['url']) for entry_id in running
@@ -177,7 +193,7 @@ class DownloadJobs:
                 continue
             if entry.payload.get('alert'):
                 site = site_key(entry.payload['url'])
-                if site in retry_sites:
+                if site in retry_sites and site not in parallel_sites:
                     continue
                 retry_sites.add(site)
             yield entry

@@ -96,6 +96,7 @@ from src.bot.ui import (
 )
 from src.core.chapter_selection import ChapterSelectionError, parse_chapter_selection
 from src.core.config import Settings
+from src.core.retry_rounds import interruptible
 from src.core.download_queue import (
     AO3ReadPausedError,
     FAILOVER_PRIORITY,
@@ -645,6 +646,11 @@ async def on_queue_command(
             outage = ' · пауза после ограничения запросов'
             if waiting and not (saved and saved.paused):
                 outage += f' · следующая попытка примерно через {ceil(ao3_retry_in / 60)} мин.'
+        cycle = download_queues.rounds.get(key)
+        if cycle and (cycle.pending or cycle.failed):
+            outage += f' · круг {cycle.number}, проверено {cycle.checked}, отложено {len(cycle.failed)}'
+            if cycle.remaining:
+                outage += f' · повтор через {ceil(cycle.remaining / 60)} мин.'
         detail = phases.get(key, {})
         converting = detail.get('convert', 0)
         extra = (f' · скачивание {active - converting}, создание файлов {converting}, '
@@ -657,6 +663,18 @@ async def on_queue_command(
 async def on_my_queue(message: Message, download_queues: DownloadQueuePool) -> None:
     text, markup = _my_queue_page(download_queues, message.from_user.id, message.chat.id, 0)
     await message.answer(text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+
+@router.message(or_f(Command('resetwait'), F.text == '🔄 Сбросить ожидание'))
+async def on_reset_wait(message: Message, admin_chat_id: int | None, download_queues: DownloadQueuePool):
+    if not _is_admin(message, admin_chat_id):
+        await message.answer('Команда доступна только администратору.')
+        return
+    protected = download_queues.reset_waits()
+    text = 'Внутренние таймеры ожидания сброшены. Заявки сохранены.'
+    if protected:
+        text += '\nСохраняю обязательный Retry-After для ' + ', '.join(protected) + '.'
+    await message.answer(text)
 
 
 @router.message(Command('stop'))
@@ -1389,6 +1407,7 @@ async def _prepare_chapter_prompt(
             from src.bot.discovery import offer_hub
             await offer_hub(*alternative)
             alternative = None
+        cycle = queues.rounds.get(site_key(url))
         async def preview_job():
             job = current_job.get()
             if job is not None:
@@ -1400,20 +1419,35 @@ async def _prepare_chapter_prompt(
                     async def fetch_preview():
                         return await run_worker(ficbook_client.preview, url, progress.from_thread)
                     if site_key(url) == 'archiveofourown.org':
-                        return await _run_site_request(queues, fetch_preview, progress, formats, ao3=True,
+                        return await _run_site_request(queues, fetch_preview, progress, formats, ao3=True, cyclic=True,
                                                        notify=(alert_bot or message.bot, admin_chat_id))
                     if site_key(url) == 'ranobelib.me':
-                        return await _run_site_request(queues, fetch_preview, progress, formats, ao3=False,
+                        return await _run_site_request(queues, fetch_preview, progress, formats, ao3=False, cyclic=True,
                                                        alternative=alternative,
                                                        notify=(alert_bot or message.bot, admin_chat_id))
                     return await fetch_preview()
                 except AO3SiteUnavailableError:
                     queues.mark_site_unavailable('archiveofourown.org')
                     await _site_wait(_wait_for_ao3_recovery(queues, progress, formats))
-        preview = await queues.run_preview(
-            preview_job,
-            user_id=message.from_user.id if message.from_user else None,
-        )
+        job = current_job.get()
+        key = job.saved.id if job and job.saved else id(progress)
+        if cycle:
+            cycle.register(key)
+        try:
+            while True:
+                if cycle and key in cycle.failed:
+                    await _site_wait(cycle.wait(key, (alert_bot or message.bot, admin_chat_id)))
+                try:
+                    preview = await queues.run_preview(
+                        preview_job, user_id=message.from_user.id if message.from_user else None)
+                    break
+                except _RetryWork:
+                    cycle.complete(key, retry=True)
+                    if job:
+                        job.started = False
+        finally:
+            if cycle:
+                _leave_round(cycle, key, job)
     except asyncio.CancelledError:
         await progress.close()
         await _delete_chapter_status(status)
@@ -1678,6 +1712,9 @@ def _cancel_owned_job(download_queues, token, user_id, chat_id):
                 chat = entry.payload['message']['chat']
                 if entry.payload['token'] == token and chat['id'] == chat_id and sender.get('id', chat_id) == user_id:
                     saved.finish(entry)
+                    cycle = download_queues.rounds.get(site_key(entry.payload['url']))
+                    if cycle:
+                        cycle.complete(entry.id)
                     return 'Загрузка отменена.'
     if _jobs.cancel(token, user_id, chat_id):
         return 'Отмена запрошена. Текущий запрос может завершиться по таймауту.'
@@ -2139,6 +2176,11 @@ async def _process_download_impl(
             await _replace_status_with_notice(message, status, admin_chat_id, text)
 
     shared = None
+    cycle = download_queues.rounds.get(assignment.key)
+    round_key = entry.id if entry and job is root_job else id(progress_state)
+    fresh = cycle is not None and restoring_job.get() is None
+    if cycle:
+        cycle.register(round_key)
     try:
         if assignment.key == 'archiveofourown.org' and isinstance(ficbook_client, FicbookClient):
             accounts = ficbook_client.site_accounts.get(assignment.key, ())
@@ -2151,15 +2193,18 @@ async def _process_download_impl(
                 shared = download_queues.join_work(share_key)
         download_id = await _start_download(analytics_store, message, url)
         attempted_slots: set[int] = set()
-        work_retries = iter((60, 300))
+        round_notify = (alert_bot or message.bot, admin_chat_id)
         alternative = ((message, url) if assignment.key == 'ranobelib.me'
-                       and not (redelivery or grouped or follow) else None)
+                       and not (redelivery or follow) else None)
         if alternative and download_queues.ranobelib_retry_at > monotonic():
             from src.bot.discovery import offer_hub
             await offer_hub(*alternative)
             alternative = None
         failover = False
         while True:
+            if cycle and round_key in cycle.failed:
+                fresh = False
+                await _site_wait(cycle.wait(round_key, round_notify))
             current = assignment
             if current.ficbook_slot is not None:
                 attempted_slots.add(current.ficbook_slot)
@@ -2250,7 +2295,7 @@ async def _process_download_impl(
                                 story = await _run_site_request(
                                     download_queues, fetch_story, active_progress, formats,
                                     state=progress_state, ao3=current.key == 'archiveofourown.org',
-                                    work_retries=work_retries,
+                                    cyclic=True,
                                     alternative=alternative,
                                     notify=(alert_bot or message.bot, admin_chat_id),
                                 )
@@ -2383,24 +2428,17 @@ async def _process_download_impl(
                     priority_level=level,
                     user_id=message.from_user.id if message.from_user else None,
                     continuation=failover,
+                    fresh=fresh,
                     on_completed=send_completed,
                     admin_retry=bool(redelivery and redelivery.alert and redelivery.alert.get('queued')),
                 )
                 break
-            except _RetryAO3Work as retry:
+            except _RetryWork:
+                cycle.complete(round_key, retry=True)
                 # The scheduler has released the site ticket. Other books can start now.
                 if root_job is not None:
                     root_job.started = False
                     root_job.phase = 'queued'
-                retry_id = restoring_job.get() if redelivery is not None else None
-                try:
-                    if retry_id and saved is not None and saved.resume_pending:
-                        saved.sleeping_retries.add(retry_id)
-                        saved.resume_pending()
-                    await _site_wait(asyncio.sleep(retry.delay))
-                finally:
-                    if retry_id and saved is not None:
-                        saved.sleeping_retries.discard(retry_id)
                 continue
             except (FicbookRateLimitError, FicbookLoginError) as exc:
                 if current.ficbook_slot is None:
@@ -2490,6 +2528,8 @@ async def _process_download_impl(
                                 opening_page=opening_page)
         await report_failure(_developer_error_text(), as_error=True, error=exc)
     finally:
+        if cycle:
+            _leave_round(cycle, round_key, root_job)
         if shared is not None:
             download_queues.leave_work(share_key, shared)
         if progress is not None:
@@ -2586,14 +2626,14 @@ async def _answer_document_with_retry(
             await asyncio.sleep(TELEGRAM_SEND_RETRY_DELAY_SECONDS)
 
 
-async def _site_wait(operation: Awaitable[None]) -> None:
+async def _site_wait(operation: Awaitable[Any]) -> Any:
     job = current_job.get()
     root_job = (job.parent or job) if job else None
     if root_job is not None:
         root_job.waiting_for_site = True
     try:
         async with suspend_download_slot():
-            await operation
+            return await operation
     finally:
         if root_job is not None:
             root_job.waiting_for_site = False
@@ -2603,15 +2643,23 @@ async def _run_ao3_request(queues, operation, progress, formats, *, state=None):
     return await _run_site_request(queues, operation, progress, formats, state=state, ao3=True)
 
 
-async def _report_site_delay(queues, site, notify):
+def _leave_round(cycle, key, job):
+    if job and job.saved and not job.cancel_requested and asyncio.current_task().cancelling():
+        # /stop and shutdown keep durable jobs for resume.
+        cycle.pending.discard(key)
+        return
+    cycle.complete(key)
+
+
+async def _report_site_delay(queues, site, notify, *, after_hour=False):
     now = monotonic()
     elapsed = now - queues.outage_started.setdefault(site, now)
-    if elapsed >= 21600 and site not in queues.outage_reported and notify and notify[1]:
+    if after_hour and site not in queues.outage_reported and notify and notify[1]:
         sender, admin = notify
         reason = ('HTTP 429' if site == 'AO3' else
                   'API недоступен' if queues.ranobelib_api_down else 'площадка ограничила доступ')
         try:
-            await sender.send_message(admin, f'{site} · загрузки приостановлены более 6 часов. '
+            await sender.send_message(admin, f'{site} · после часовой паузы площадка всё ещё недоступна. '
                                       f'Причина — {reason}. Заявки в очереди. Подробности в /queue.')
         except Exception as exc:
             logger.warning('site_delay_notice_failed site=%s error=%s', site, type(exc).__name__)
@@ -2620,13 +2668,12 @@ async def _report_site_delay(queues, site, notify):
     return elapsed
 
 
-class _RetryAO3Work(Exception):
-    def __init__(self, delay):
-        self.delay = delay
+class _RetryWork(Exception):
+    pass
 
 
 async def _run_site_request(queues, operation, progress, formats, *, ao3, state=None, notify=None,
-                            work_retries=None, alternative=None):
+                            cyclic=False, alternative=None):
     from src.sources.ao3_browser import BrowserTransientError
     from src.sources.ao3_http import is_transient_ao3_error
 
@@ -2640,7 +2687,9 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
     async def show_wait(text):
         await progress.start_phase(state.with_identity(text) if state else text, thread_updates=False)
 
-    retries = work_retries if work_retries is not None else iter((60, 300))
+    from src.sources.ranobelib import RanobelibAccessError, RanobelibNotFoundError
+    retries = iter((60, 120))
+    waited_hour = False
     acquired = False
 
     def remaining():
@@ -2668,26 +2717,24 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
                     from src.bot.discovery import offer_hub
                     await offer_hub(*alternative)
                     alternative = None
-                elapsed = await _report_site_delay(queues, site, notify)
+                event = queues.reset_event
+                elapsed = await _report_site_delay(queues, site, notify, after_hour=waited_hour)
                 delay = remaining()
                 if delay <= 0:
                     break
                 await show_wait(waiting_text() + f'\nСледующая проверка через {ceil(delay / 60)} мин.'
                                 + (f'\nПлощадка недоступна уже {int(elapsed // 3600)} ч. Заявка сохранена.'
                                    if elapsed >= 3600 else ''))
-                # Long Retry-After values still need a status update without touching the site.
-                for threshold in (3600, 21600):
-                    if elapsed < threshold:
-                        delay = min(delay, threshold - elapsed)
-                        break
                 with suspend_deadline():
-                    await _site_wait(asyncio.sleep(delay))
+                    completed = await _site_wait(interruptible(event, delay, asyncio.sleep))
+                    waited_hour = completed and delay >= 3599
             if ao3 and state is not None:
+                event = queues.reset_event
                 interval = queues.ao3_next_download - monotonic()
                 if interval > 0:
                     await show_wait(f'Соблюдаю интервал между загрузками AO3. Осталось {ceil(interval)} сек.')
                     with suspend_deadline():
-                        await _site_wait(asyncio.sleep(interval))
+                        await _site_wait(interruptible(event, interval, asyncio.sleep))
             active = state.status(formats) if state else _CHAPTERS_LOADING
             await progress.start_phase(active)
             try:
@@ -2708,20 +2755,38 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
                 continue
             except FicbookError as error:
                 cause = error.__cause__
-                if not ao3 or not (isinstance(cause, BrowserTransientError) or is_transient_ao3_error(cause)):
+                if ao3:
+                    if not (isinstance(cause, BrowserTransientError) or is_transient_ao3_error(cause)):
+                        raise
+                elif isinstance(cause, (RanobelibAccessError, RanobelibNotFoundError)):
+                    missing = (isinstance(cause, RanobelibNotFoundError) or
+                               getattr(cause.__cause__, 'code', None) in (401, 403))
+                    if alternative:
+                        from src.bot.discovery import offer_hub
+                        await offer_hub(*alternative, standalone=missing)
+                    if missing:
+                        raise
+                else:
                     raise
+                if cyclic:
+                    queues.outage_started.pop(site, None)
+                    queues.outage_reported.discard(site)
+                    if ao3:
+                        queues.clear_ao3_rate_limit()
+                    else:
+                        queues.clear_ranobelib_pause()
+                    await show_wait(f'{site} не отдал работу. Проверю её снова после остальных заявок.')
+                    raise _RetryWork from error
                 pause = next(retries, None)
                 if pause is None:
                     raise
-                logger.warning('ao3_temporary_failure cause=%s retry_seconds=%d', type(cause).__name__, pause)
-                text = f'Соединение с AO3 прервалось. Заявка в очереди. Повторю через {pause // 60} мин.'
+                logger.warning('temporary_failure site=%s cause=%s retry_seconds=%d', site, type(cause).__name__, pause)
+                text = f'Соединение с {site} прервалось. Заявка в очереди. Повторю через {pause // 60} мин.'
                 await progress.start_phase(state.with_identity(text) if state else text, thread_updates=False)
-                if work_retries is not None:
-                    raise _RetryAO3Work(pause) from error
                 acquired = False
                 lock.release()
                 with suspend_deadline():
-                    await _site_wait(asyncio.sleep(pause))
+                    await _site_wait(interruptible(queues.reset_event, pause, asyncio.sleep))
                     await _site_wait(wait_turn())
                 continue
             queues.outage_started.pop(site, None)
@@ -2773,7 +2838,7 @@ async def _wait_for_ficbook_recovery(
         force=True,
     )
     while True:
-        await asyncio.sleep(FICBOOK_SITE_RECHECK_SECONDS)
+        await interruptible(queues.reset_event, FICBOOK_SITE_RECHECK_SECONDS, asyncio.sleep)
         check_deadline()
         status = await run_worker(client.ficbook_site_status)
         if status is FicbookSiteStatus.UNAVAILABLE:
@@ -3030,14 +3095,21 @@ async def run_bot(settings: Settings) -> None:
         finally:
             restoring_job.reset(context)
             restore_tasks.pop(entry.id, None)
+            cycle = queues.rounds.get(site_key(entry.payload['url']))
+            if cycle and not asyncio.current_task().cancelling() and entry.id in cycle.pending:
+                cycle.complete(entry.id)
             if entry.payload.get('alert') and not asyncio.current_task().cancelling():
                 restore_downloads()
 
     def restore_downloads():
         if shutting_down:
             return
-        for entry in saved.restore_candidates(restore_tasks, failed_alert_restores):
+        for entry in saved.restore_candidates(restore_tasks, failed_alert_restores, parallel_sites=queues.rounds):
             if _jobs.get(entry.payload['token']) is None:
+                cycle = queues.rounds.get(site_key(entry.payload['url']))
+                if cycle and entry.payload['kind'] != 'collection':
+                    # Count jobs still loading settings before closing a restored pass.
+                    cycle.register(entry.id)
                 restore_tasks[entry.id] = asyncio.create_task(restore(entry))
 
     dispatcher['restore_downloads'] = restore_downloads
@@ -3128,6 +3200,7 @@ async def _set_bot_commands(bot: Bot, admin_chat_id: int | None) -> None:
                     BotCommand(command="queue", description="Очередь по платформам"),
                     BotCommand(command="stop", description="Подготовить бота к перезапуску"),
                     BotCommand(command="resume", description="Возобновить скачивания"),
+                    BotCommand(command="resetwait", description="Сбросить ожидание"),
                     BotCommand(command="subhelp", description="Управление подписками"),
                     BotCommand(command="substats", description="Статистика подписок"),
                     BotCommand(command="grant", description="Выдать доступ пользователю"),

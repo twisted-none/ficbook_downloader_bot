@@ -59,19 +59,15 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
     async def test_ao3_work_yields_ticket_and_request_lock(self):
         queues = DownloadQueuePool()
         queue = queues.assign('https://archiveofourown.org/works/1').queue
-        retries = iter((60, 300))
         async def fail():
             raise FicbookError('incomplete') from BrowserTransientError('temporary')
         async def fetch(operation):
-            return await app._run_site_request(queues, operation, AsyncMock(), (), ao3=True, work_retries=retries)
-        for pause in (60, 300):
-            with self.assertRaises(app._RetryAO3Work) as caught:
+            return await app._run_site_request(queues, operation, AsyncMock(), (), ao3=True, cyclic=True)
+        for _ in range(3):
+            with self.assertRaises(app._RetryWork):
                 await queue.run(lambda: fetch(fail))
-            self.assertEqual(caught.exception.delay, pause)
             self.assertFalse(queues.ao3_request_lock.locked())
             self.assertEqual(await queue.run(lambda: fetch(AsyncMock(return_value='next'))), 'next')
-        with self.assertRaises(FicbookError):
-            await queue.run(lambda: fetch(fail))
 
     def test_paid_after_empty_chapter(self):
         client = FicbookClient()

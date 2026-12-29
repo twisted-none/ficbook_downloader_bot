@@ -88,7 +88,10 @@ async def _show(message, user_id, works, *, author=False, premium=False, premium
     _views[token] = view
 
 
-async def offer_hub(message, url):
+_alternative_slots = asyncio.Semaphore(2)
+
+
+async def offer_hub(message, url, *, standalone=False):
     from src.sources.registry import normalize_url
     from src.sources import ranobehub, ranobeme
     query = normalize_url(url).partition('--')[2].replace('-', ' ').replace('_', ' ').strip()
@@ -104,13 +107,18 @@ async def offer_hub(message, url):
                 return WorkList('', '', (), False)
 
         job = current_job.get()
-        hub, me = await asyncio.gather(lookup(ranobehub), lookup(ranobeme))
-        works = tuple(WorkResult(item.title, item.url, job.token if job else '')
+        if job and getattr(job, 'alternative_offered', False):
+            return
+        if job:
+            job.alternative_offered = True
+        async with _alternative_slots:
+            hub, me = await asyncio.gather(lookup(ranobehub), lookup(ranobeme))
+        works = tuple(WorkResult(item.title, item.url, job.token if job and not standalone else '')
                       for pair in zip_longest(hub.works, me.works) for item in pair if item)
         if works:
-            title = (f'RanobeLIB сейчас недоступен. Возможные совпадения по запросу «{query[:100]}». '
+            title = (f'Не удалось получить книгу с RanobeLIB. Возможные совпадения по запросу «{query[:100]}». '
                      'Перевод и номера глав могут отличаться. Выбери книгу для скачивания целиком. '
-                     'После успешной отправки сниму исходную заявку с очереди.')
+                     + ('' if standalone else 'После успешной отправки сниму исходную заявку с очереди.'))
             await _show(message, message.from_user.id, WorkList(title, url, works, hub.complete and me.complete))
     except Exception as error:
         # Optional lookup and Telegram delivery must not discard a queued RanobeLIB job.

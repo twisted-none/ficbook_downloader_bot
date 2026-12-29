@@ -231,32 +231,32 @@ def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[in
         downloaded = BeautifulSoup(bundle['download'], 'lxml')
         bodies = downloaded.select('#chapters > div.userstuff')
         if len(bodies) != expected or any(not body.get_text(' ', strip=True) for body in bodies):
-            raise BrowserDownloadError('AO3 вернул HTML-файл с отсутствующим текстом глав.')
+            raise BrowserTransientError('AO3 вернул HTML-файл с отсутствующим текстом глав.')
         headings = downloaded.select('#chapters > .meta.group h2.heading')
         links = [{'title': heading.get_text(' ', strip=True), 'url': f'{origin}#chapter-{index}'}
                  for index, heading in enumerate(headings, 1)]
         if not links and expected == 1:
             links = [{'title': title, 'url': origin}]
         if len(links) != expected:
-            raise BrowserDownloadError('AO3 вернул неполный HTML-файл: число глав не совпадает.')
+            raise BrowserTransientError('AO3 вернул неполный HTML-файл: число глав не совпадает.')
         for link, (_, chapter_url) in zip(links, options):
             link['url'] = chapter_url
         wanted = [(i, link) for i, link in enumerate(links, 1) if selected is None or i in selected]
         try:
             chapters = parse_download(_clean(bundle['download'], origin), links, wanted, description)
         except ValueError as error:
-            raise BrowserDownloadError('AO3 вернул неполный HTML-файл работы.') from error
+            raise BrowserTransientError('AO3 вернул неполный HTML-файл работы.') from error
     else:
         contents = root.select_one('#chapters')
         groups = contents.select(':scope > .chapter') if contents else []
         if not groups and contents and expected == 1:
             groups = [contents]
         if len(groups) != expected:
-            raise BrowserDownloadError('AO3 вернул неполную работу: число глав не совпадает.')
+            raise BrowserTransientError('AO3 вернул неполную работу: число глав не совпадает.')
         for index, group in enumerate(groups, 1):
             bodies = group.select(':scope > .userstuff')
             if len(bodies) != 1 or not bodies[0].get_text(' ', strip=True):
-                raise BrowserDownloadError(f'AO3 не предоставил текст главы {index}.')
+                raise BrowserTransientError(f'AO3 не предоставил текст главы {index}.')
         chapter_path_pattern = re.compile(rf'/works/{identifier}/chapters/[1-9][0-9]*')
         for index, group in enumerate(groups, 1):
             if selected is not None and index not in selected:
@@ -280,7 +280,7 @@ def parse_browser_work(url: str, bundle: dict, selected: set[int] | frozenset[in
         if endnotes and chapters:
             chapters[-1].html += _clean(str(endnotes), origin)
     if not chapters or any(not BeautifulSoup(c.html, 'lxml').get_text(' ', strip=True) for c in chapters):
-        raise BrowserDownloadError('AO3 вернул пустой текст работы.')
+        raise BrowserTransientError('AO3 вернул пустой текст работы.')
     def value(selector):
         node = soup.select_one(selector)
         return node.get_text(' ', strip=True) if node else ''

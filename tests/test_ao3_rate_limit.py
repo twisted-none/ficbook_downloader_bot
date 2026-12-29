@@ -79,12 +79,12 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
     def test_missing_retry_after_backs_off_and_success_resets_the_delay(self):
         queues = DownloadQueuePool()
         now = 100.0
-        for delay in (300, 600, 1200, 2400, 4800, 9600, 19200, 21600, 21600):
+        for delay in (60, 120, 300, 600, 1800, 3600, 3600):
             self.assertEqual(queues.record_ao3_rate_limit(None, now=now), delay)
             now += delay
         self.assertEqual(queues.record_ao3_rate_limit(7200, now=now), 7200)
         queues.clear_ao3_rate_limit()
-        self.assertEqual(queues.record_ao3_rate_limit(None, now=now), 300)
+        self.assertEqual(queues.record_ao3_rate_limit(None, now=now), 60)
 
     async def test_admin_queue_shows_time_until_next_ao3_attempt(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1), answer=AsyncMock())
@@ -144,7 +144,7 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
                 queues, work, SimpleNamespace(start_phase=AsyncMock()), ('epub',)), 'story')
         suggestions.assert_not_awaited()
         work.assert_awaited_once()
-        self.assertEqual(pauses, [300])
+        self.assertEqual(pauses, [60])
         self.assertEqual(queues.ao3_retry_at, 0)
 
     def test_download_and_preview_preserve_rate_limit(self):
@@ -204,7 +204,7 @@ class AO3RateLimitTests(unittest.IsolatedAsyncioTestCase):
         queues = DownloadQueuePool()
         entered = asyncio.Event()
         async def sleep(delay):
-            self.assertGreater(delay, 299)
+            self.assertGreater(delay, 59)
             entered.set()
             await asyncio.Event().wait()
         with patch.object(app, 'asyncio', SimpleNamespace(sleep=sleep, wait_for=asyncio.wait_for)):

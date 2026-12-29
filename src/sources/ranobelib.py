@@ -204,7 +204,7 @@ class RanobelibClient:
             fallback_added = False
             nodes = soup.find_all('img')
             if not soup.get_text(' ', strip=True) and not nodes:
-                raise RanobelibError(
+                raise RanobelibAccessError(
                     f"RanobeLIB вернул пустую главу {chapter.index}.",
                     user_message=f"Глава {chapter.index} сейчас недоступна на RanobeLIB.",
                 )

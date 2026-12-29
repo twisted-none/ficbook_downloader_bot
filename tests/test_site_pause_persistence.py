@@ -53,12 +53,12 @@ class SitePauseTests(unittest.IsolatedAsyncioTestCase):
             saved = DownloadJobs(path, 1, 10)
             try:
                 queues = DownloadQueuePool()
-                with patch('src.core.download_queue.time', return_value=1100), \
+                with patch('src.core.download_queue.time', return_value=1030), \
                         patch('src.core.download_queue.monotonic', return_value=5):
                     queues.restore_site_pauses(saved)
-                    self.assertEqual(queues.ao3_retry_at, 205)
-                    self.assertEqual(queues.ranobelib_retry_at, 805)
-                    self.assertEqual(queues.record_ao3_rate_limit(None, now=205), 600)
+                    self.assertEqual(queues.ao3_retry_at, 35)
+                    self.assertEqual(queues.ranobelib_retry_at, 35)
+                    self.assertEqual(queues.record_ao3_rate_limit(None, now=35), 120)
                     queues.clear_ao3_rate_limit()
                     self.assertEqual([row[0] for row in saved.site_pauses()], ['ranobelib.me'])
                     queues.clear_ranobelib_pause()
