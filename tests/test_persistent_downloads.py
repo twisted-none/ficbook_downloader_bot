@@ -25,6 +25,18 @@ class PersistentDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.message = Message(message_id=1, date=datetime.now(timezone.utc),
             chat=Chat(id=20, type='private'), from_user=User(id=20, is_bot=False, first_name='Reader'))
 
+    def test_retired_sources_stay_on_disk_but_do_not_block_downloads(self):
+        from src.sources.registry import is_supported_story_url
+        for url in ('https://ranobe.me/ranobe606', 'https://ranobehub.org/ranobe/2113-test'):
+            self.assertFalse(is_supported_story_url(url))
+            self.saved.add({'url': url})
+        active = self.saved.add({'url': 'https://ranobelib.me/ru/book/123--test'})
+        reopened = DownloadJobs(self.path, 1, 2)
+        self.addCleanup(reopened.db.close)
+        self.assertEqual(list(reopened.entries), [active.id])
+        self.assertEqual(reopened.db.execute('SELECT count(*) FROM downloads').fetchone()[0], 3)
+        reopened.add({'url': 'https://archiveofourown.org/works/123'})
+
     def submit(self, url, operation):
         return asyncio.create_task(app._run_tracked(self.message, url, ('fb2', 'epub'), False,
             {2}, 'work', None, operation, saved_jobs=self.saved))

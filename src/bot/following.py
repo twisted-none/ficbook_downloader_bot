@@ -23,7 +23,7 @@ from src.core.download_queue import AO3ReadPausedError, QueueFullError
 from src.core.limits import ResourceLimitError, run_worker
 from src.exporters.formats import ALLOWED_FORMATS
 from src.sources.ficbook import FicbookError
-from src.sources.registry import is_supported_story_url, normalize_url, site_key
+from src.sources.registry import is_supported_source, is_supported_story_url, normalize_url, site_key
 from src.sources.share_links import extract_download_url
 
 
@@ -375,6 +375,8 @@ async def check_follows(saved, queues, client, analytics, enqueue):
     pending = {job.payload['follow']['id'] for job in saved.entries.values() if job.payload.get('follow')}
     groups = defaultdict(list)
     for row in saved.library.follows():
+        if not is_supported_source(row['url']):
+            continue
         user_id = row['user_id']
         if user_id not in active:
             active[user_id] = await has_subscription(analytics, user_id)

@@ -19,6 +19,22 @@ PAGE = '''<div id="main"><dl class="work meta"><dd class="chapters">2/2</dd>
 
 
 class AO3BrowserTests(unittest.TestCase):
+    def test_collection_work_and_chapter(self):
+        from src.sources.ao3_browser import work_id
+        from src.sources.registry import normalize_url
+        url = 'https://archiveofourown.org/collections/slickfest25/works/74242296'
+        canonical = 'https://archiveofourown.org/works/74242296'
+        self.assertEqual(normalize_url(url), canonical)
+        self.assertEqual(work_id(url), '74242296')
+        self.assertEqual(normalize_url(url + '/chapters/123/?view_adult=true&redirect=x'),
+                         canonical + '/chapters/123?view_adult=true')
+        with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
+                patch('src.sources.ao3_browser.fetch_bundle', return_value={'page': PAGE, 'download': ''}) as fetch:
+            client = FicbookClient(ao3_browser_first=True)
+            self.assertEqual(len(client.download(url).chapters), 2)
+            client.preview(url)
+            self.assertEqual([call.args[0] for call in fetch.call_args_list], [canonical, canonical])
+
     def test_browser_first_is_opt_in_and_preserves_selection(self):
         with patch.dict('os.environ', {'AO3_BROWSER_URL': 'http://ao3-browser:8000'}), \
                 patch('src.sources.ao3_browser.fetch_bundle', return_value={'page': PAGE, 'download': ''}) as fetch, \

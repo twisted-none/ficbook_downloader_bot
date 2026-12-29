@@ -77,8 +77,6 @@ class SearchFilterMatrix(unittest.TestCase):
 
     def test_combinations_and_full_reset(self):
         cases = {
-            'ranobeme': [('q', 'Circle of Inevitability')],
-            'ranobehub': [('q', 'Dungeon Artist')],
             'ficbook': [('ratings[]', '5'), ('ratings[]', '6'), ('tags_exclude[]', '42')],
             'ao3': [('work_search[fandom_names]', 'A, B'), ('work_search[complete]', 'T')],
             'ao3_tags': [('tag_id', 'A/B'), ('exclude_work_search[fandom_ids][]', '42')],

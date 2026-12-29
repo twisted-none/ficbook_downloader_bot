@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, '/app')
 
@@ -15,6 +15,26 @@ from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_play
 from browser.transport import HOSTS, allowed_url, native_transport
 
 MAX_BYTES = 16 * 1024 * 1024
+
+
+def adult_prompt(page, identifier):
+    # Ignore links in the work itself. Only follow AO3's own consent action for this work.
+    target = page.evaluate(r"""() => {
+        const main = document.querySelector('#main');
+        if (!main || main.querySelector('#workskin, #chapters') ||
+            !main.textContent.includes('This work could have adult content')) return null;
+        const link = [...main.querySelectorAll('a[href]')].find(a =>
+            !a.closest('.userstuff') && /^yes,\s*continue$/i.test(a.textContent.trim()));
+        return link ? link.href : '';
+    }""")
+    if target is None:
+        return False
+    parts = urlsplit(target)
+    if (parts.scheme != 'https' or parts.netloc not in {'archiveofourown.org', 'www.archiveofourown.org'}
+            or parts.path.rstrip('/') != f'/works/{identifier}'
+            or parse_qs(parts.query).get('view_adult') != ['true']):
+        raise BrowserFailure('invalid_adult_prompt', 'adult_consent')
+    return True
 
 
 class Maintenance(Exception):
@@ -174,14 +194,28 @@ def run(identifier, events=None):
             check_response('status')
             return {'work_id': 'status', 'status': 'available' if available and page_status == 200 else 'unknown'}
 
-        navigate(origin + '?view_adult=true&view_full_work=true', 'full_work')
+        confirmed = False
+
+        def open_work(url, stage):
+            nonlocal confirmed
+            navigate(url, stage)
+            if adult_prompt(page, identifier):
+                if confirmed:
+                    raise BrowserFailure('repeated_adult_prompt', 'adult_consent')
+                confirmed = True
+                # Use the same context and the validated GET action, dropping unrelated parameters.
+                navigate(origin + '?view_adult=true', 'adult_consent')
+                if adult_prompt(page, identifier):
+                    raise BrowserFailure('repeated_adult_prompt', 'adult_consent')
+
+        open_work(origin + '?view_adult=true&view_full_work=true', 'full_work')
         document = work_document(page)
         check_response('full_work')
         if document and complete(page):
             return {'work_id': identifier, 'page': document, 'download': ''}
         # Reuse the public work metadata for the HTML export, even if the text is incomplete.
         if not document or not page.locator('dd.chapters').count():
-            navigate(origin + '?view_adult=true', 'work_page')
+            open_work(origin + '?view_adult=true', 'work_page')
             document = work_document(page)
             check_response('work_page')
             if document and complete(page):

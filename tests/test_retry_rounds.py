@@ -11,7 +11,6 @@ from src.core.models import Story
 from src.core.retry_rounds import RetryRounds
 from src.sources.ao3_browser import BrowserTransientError
 from src.sources.ficbook import FicbookError, RanobelibSiteUnavailableError
-from src.sources.ranobelib import RanobelibAccessError
 from src.storage.download_jobs import DownloadJobs
 from tests.test_download_status_flow import IncomingMessage, NoopAction
 
@@ -145,19 +144,6 @@ class RetryTests(IsolatedAsyncioTestCase):
         gate.set()
         await asyncio.gather(first, old, new)
         self.assertEqual(order, [1, 3, 2])
-
-    async def test_ranobe_individual_failure_searches_both(self):
-        error = FicbookError('chapter')
-        error.__cause__ = RanobelibAccessError('empty')
-        message = IncomingMessage()
-        url = 'https://ranobelib.me/ru/book/223838--dungeon-artist'
-        results = SimpleNamespace(works=(), complete=True)
-        with patch('src.bot.discovery.run_worker', new=AsyncMock(return_value=results)) as search:
-            with self.assertRaises(app._RetryWork):
-                await app._run_site_request(DownloadQueuePool(), AsyncMock(side_effect=error), AsyncMock(),
-                                            (), ao3=False, cyclic=True, alternative=(message, url))
-        self.assertEqual({call.args[0].__module__ for call in search.await_args_list},
-                         {'src.sources.ranobehub', 'src.sources.ranobeme'})
 
     async def test_download_new_while_old_waits_then_reset_no_duplicate(self):
         queues = DownloadQueuePool()

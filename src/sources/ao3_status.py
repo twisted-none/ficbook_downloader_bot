@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 logger = logging.getLogger(__name__)
 
 AO3_REQUEST_STAGES = ('status', 'full_work', 'work_page', 'chapter_index', 'chapter',
-                      'html_export', 'login', 'search', 'other')
+                      'html_export', 'adult_consent', 'login', 'search', 'other')
 
 
 def ao3_request_stage(url: str) -> str:

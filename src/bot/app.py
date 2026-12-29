@@ -1080,17 +1080,10 @@ async def on_broadcast_text(message: Message, admin_chat_id: int | None, user_st
 
 
 async def _download_found_work(message, client, admin_id, alert_bot, analytics, queues, priority_ids, *, work):
-    original = getattr(work, 'original', '')
-    if original:
-        job = _jobs.get(original)
-        if (not job or job.user_id != message.from_user.id or job.chat_id != message.chat.id
-                or job.cancel_requested or site_key(job.key[2]) != 'ranobelib.me'):
-            await message.answer('Исходная заявка уже закрыта. Для новой загрузки отправь ссылку на книгу.')
-            return False
     settings = await _get_user_download_settings(analytics, message.from_user.id)
     return await _process_download(message, client, admin_id, alert_bot, analytics, queues, work.url, settings.formats,
                             priority_ids, cover_enabled=settings.cover_enabled, opening_page=settings.opening_page,
-                            known_title=work.title, original=original)
+                            known_title=work.title)
 
 
 register_author_watch(router, _download_found_work)
@@ -1238,7 +1231,7 @@ async def on_link(
     url = extract_download_url(message.text or "")
     if not url:
         await message.answer(
-            "Нужна ссылка на Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, RanobeHub, Ranobe.me, Взахлёб (zahleb.me) или Litnet.",
+            "Нужна ссылка на Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб (zahleb.me) или Litnet.",
             reply_markup=_main_keyboard_for_message(message, admin_chat_id),
         )
         return
@@ -1402,11 +1395,6 @@ async def _prepare_chapter_prompt(
     progress = ProgressMessage(status)
     try:
         queues = download_queues or DownloadQueuePool()
-        alternative = (message, url) if site_key(url) == 'ranobelib.me' else None
-        if alternative and queues.ranobelib_retry_at > monotonic():
-            from src.bot.discovery import offer_hub
-            await offer_hub(*alternative)
-            alternative = None
         cycle = queues.rounds.get(site_key(url))
         async def preview_job():
             job = current_job.get()
@@ -1423,7 +1411,6 @@ async def _prepare_chapter_prompt(
                                                        notify=(alert_bot or message.bot, admin_chat_id))
                     if site_key(url) == 'ranobelib.me':
                         return await _run_site_request(queues, fetch_preview, progress, formats, ao3=False, cyclic=True,
-                                                       alternative=alternative,
                                                        notify=(alert_bot or message.bot, admin_chat_id))
                     return await fetch_preview()
                 except AO3SiteUnavailableError:
@@ -1530,7 +1517,6 @@ async def _run_tracked(
     retry_collection: FicbookCollection | None = None,
     opening_page: str = 'default',
     collection_retry_token: str | None = None,
-    original: str = '',
 ) -> bool | None:
     user_id = message.from_user.id if message.from_user else message.chat.id
     key = download_key(user_id, message.chat.id, url, formats, cover_enabled, chapter_numbers, opening_page)
@@ -1585,8 +1571,6 @@ async def _run_tracked(
                            'message_id': True, 'date': True, 'message_thread_id': True, 'is_topic_message': True,
                            'chat': {'id', 'type'}, 'from_user': {'id', 'is_bot', 'first_name', 'last_name', 'username'},
                        }))
-        if original:
-            payload['alternative_for'] = original
         if retry_collection is not None:
             payload['collection'] = {'title': retry_collection.title, 'urls': retry_collection.urls}
         if redelivery is not None:
@@ -1646,22 +1630,6 @@ async def _run_tracked(
     job.task = asyncio.create_task(execute())
     try:
         result = await job.task
-        original = entry.payload.get('alternative_for', original) if entry else original
-        if result is True and original and site_key(url) in {'ranobe.me', 'ranobehub.org'}:
-            source = _jobs.get(original)
-            if source and site_key(source.key[2]) == 'ranobelib.me':
-                if _jobs.cancel(original, user_id, message.chat.id):
-                    source.replaced_by_alternative = True
-                    if saved_jobs and source.saved:
-                        saved_jobs.finish(source.saved)
-            elif not source and saved_jobs:
-                for pending in list(saved_jobs.entries.values()):
-                    data = pending.payload
-                    if (data['token'] == original and site_key(data['url']) == 'ranobelib.me'
-                            and data['message']['chat']['id'] == message.chat.id
-                            and data['message']['from_user']['id'] == user_id):
-                        saved_jobs.finish(pending)
-                        break
         if entry is not None and not (redelivery and redelivery.alert and redelivery.alert.get('queued')):
             if not entry.payload.get('follow'):
                 saved_jobs.finish(entry)
@@ -1674,8 +1642,6 @@ async def _run_tracked(
         if entry is not None:
             saved_jobs.finish(entry)
         text = ('Сборник остановлен.\n' + job.text if kind == 'collection' else 'Загрузка отменена.')
-        if job.replaced_by_alternative:
-            text = 'Книга отправлена с другой площадки. Заявка RanobeLIB снята с очереди.'
         if redelivery is not None:
             redelivery.failure = 'Повторная загрузка отменена.'
         else:
@@ -2046,7 +2012,6 @@ async def _process_download(
     chapter_numbers: set[int] | None = None, raise_forbidden: bool = False,
     initial_status: Message | None = None,
     known_title: str = '',
-    original: str = '',
     redelivery: Redelivery | None = None,
     opening_page: str = 'default',
 ) -> bool | None:
@@ -2060,7 +2025,6 @@ async def _process_download(
         ),
         redelivery=redelivery,
         saved_jobs=getattr(download_queues, 'saved_jobs', None),
-        original=original,
         opening_page=opening_page,
     )
 
@@ -2194,12 +2158,6 @@ async def _process_download_impl(
         download_id = await _start_download(analytics_store, message, url)
         attempted_slots: set[int] = set()
         round_notify = (alert_bot or message.bot, admin_chat_id)
-        alternative = ((message, url) if assignment.key == 'ranobelib.me'
-                       and not (redelivery or follow) else None)
-        if alternative and download_queues.ranobelib_retry_at > monotonic():
-            from src.bot.discovery import offer_hub
-            await offer_hub(*alternative)
-            alternative = None
         failover = False
         while True:
             if cycle and round_key in cycle.failed:
@@ -2296,7 +2254,6 @@ async def _process_download_impl(
                                     download_queues, fetch_story, active_progress, formats,
                                     state=progress_state, ao3=current.key == 'archiveofourown.org',
                                     cyclic=True,
-                                    alternative=alternative,
                                     notify=(alert_bot or message.bot, admin_chat_id),
                                 )
                                 if shared is not None:
@@ -2673,7 +2630,7 @@ class _RetryWork(Exception):
 
 
 async def _run_site_request(queues, operation, progress, formats, *, ao3, state=None, notify=None,
-                            cyclic=False, alternative=None):
+                            cyclic=False):
     from src.sources.ao3_browser import BrowserTransientError
     from src.sources.ao3_http import is_transient_ao3_error
 
@@ -2713,10 +2670,6 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
             await _site_wait(wait_turn())
         while True:
             while remaining() > 0:
-                if not ao3 and alternative:
-                    from src.bot.discovery import offer_hub
-                    await offer_hub(*alternative)
-                    alternative = None
                 event = queues.reset_event
                 elapsed = await _report_site_delay(queues, site, notify, after_hour=waited_hour)
                 delay = remaining()
@@ -2761,9 +2714,6 @@ async def _run_site_request(queues, operation, progress, formats, *, ao3, state=
                 elif isinstance(cause, (RanobelibAccessError, RanobelibNotFoundError)):
                     missing = (isinstance(cause, RanobelibNotFoundError) or
                                getattr(cause.__cause__, 'code', None) in (401, 403))
-                    if alternative:
-                        from src.bot.discovery import offer_hub
-                        await offer_hub(*alternative, standalone=missing)
                     if missing:
                         raise
                 else:

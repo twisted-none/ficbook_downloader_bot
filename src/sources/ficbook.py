@@ -442,12 +442,6 @@ class FicbookClient:
     ) -> Story:
         if _site_key(normalized) == 'zahleb.me':
             return self._zahleb_request(normalized, progress=progress, chapter_numbers=chapter_numbers)
-        if _site_key(normalized) == 'ranobe.me':
-            from src.sources.ranobeme import load
-            return load(normalized, progress, chapter_numbers)
-        if _site_key(normalized) == 'ranobehub.org':
-            from src.sources.ranobehub import load
-            return load(normalized, progress, chapter_numbers)
         if _site_key(normalized) == 'fikbooks.ru':
             return self._fikbooks_request(normalized, progress=progress, chapter_numbers=chapter_numbers)
         if _is_ranobelib_url(normalized):
@@ -557,12 +551,6 @@ class FicbookClient:
     def _preview_once(self, normalized: str, account: FicbookAccount) -> StoryPreview:
         if _site_key(normalized) == 'zahleb.me':
             return self._zahleb_request(normalized, preview=True)
-        if _site_key(normalized) == 'ranobe.me':
-            from src.sources.ranobeme import load
-            return load(normalized, preview=True)
-        if _site_key(normalized) == 'ranobehub.org':
-            from src.sources.ranobehub import load
-            return load(normalized, preview=True)
         if _site_key(normalized) == 'fikbooks.ru':
             return self._fikbooks_request(normalized, preview=True)
         if _is_ranobelib_url(normalized):

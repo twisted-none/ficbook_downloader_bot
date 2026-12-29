@@ -211,8 +211,6 @@ WATTPAD_GROUPS = (
 )
 
 CATALOG_GROUPS = {
-    'ranobeme': (('Название', (Filter('q', 'Поисковый запрос', limit=100),)),),
-    'ranobehub': (('Название', (Filter('q', 'Поисковый запрос', limit=100),)),),
     'ao3': AO3_GROUPS, 'fikbooks': FIKBOOKS_GROUPS, 'hogwartsnet': HOGWARTS_GROUPS, 'zahleb': ZAHLEB_GROUPS,
     'ranobelib': RANOBE_GROUPS, 'litnet': LITNET_GROUPS, 'wattpad': WATTPAD_GROUPS, 'ao3_tags': AO3_TAG_GROUPS,
 }

@@ -24,6 +24,7 @@ from src.sources.safe_http import require_https_url
 logger = logging.getLogger(__name__)
 HOSTS = frozenset({'archiveofourown.org', 'www.archiveofourown.org', 'download.archiveofourown.org'})
 BROWSER_FAILURE_REASONS = (
+    'invalid_adult_prompt', 'repeated_adult_prompt',
     'browser_challenge', 'navigation_timeout', 'navigation_error', 'work_page_incomplete',
     'missing_work_metadata', 'http_401', 'http_403', 'http_404', 'html_export_unavailable',
     'unexpected_download', 'response_too_large', 'worker_exit', 'worker_start_error',
@@ -40,8 +41,11 @@ class BrowserTransientError(BrowserDownloadError):
 
 
 def work_id(url: str) -> str:
+    from src.sources.registry import AO3_COLLECTION_WORK
     parts = require_https_url(url.split('#', 1)[0], HOSTS)
-    match = re.fullmatch(r'/works/([1-9][0-9]{0,15})(?:/chapters/[1-9][0-9]*)?/?', parts.path)
+    collection = AO3_COLLECTION_WORK.fullmatch(parts.path)
+    path = collection[1] if collection else parts.path
+    match = re.fullmatch(r'/works/([1-9][0-9]{0,15})(?:/chapters/[1-9][0-9]*)?/?', path)
     if match is None:
         raise BrowserDownloadError('Некорректная ссылка AO3.')
     return match[1]

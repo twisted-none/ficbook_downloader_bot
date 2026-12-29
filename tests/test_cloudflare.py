@@ -83,16 +83,21 @@ class AO3ChallengeEntryTests(unittest.TestCase):
         import tempfile
         import time
         from pathlib import Path
-        from urllib.parse import urlsplit
+        from urllib.parse import parse_qs, urlsplit
         from unittest.mock import MagicMock
 
         tree = ast.parse(Path('browser/run.py').read_text(encoding='utf-8-sig'))
         nodes = [node for node in tree.body if isinstance(node, ast.ClassDef)
-                 or isinstance(node, ast.FunctionDef) and node.name == 'run']
+                 or isinstance(node, ast.FunctionDef) and node.name in {'run', 'adult_prompt'}]
         page = MagicMock()
         page.main_frame = object()
         page.title.return_value = 'Work | Archive of Our Own'
-        page.evaluate.return_value = False
+        def evaluate(script):
+            if 'This work could have adult content' in script:
+                return next(prompts, None)
+            return False
+        prompts = iter(())
+        page.evaluate.side_effect = evaluate
         page.locator.return_value.count.return_value = 1
         target = 'https://archiveofourown.org/downloads/123/work.html'
         page.locator.return_value.evaluate_all.return_value = [target]
@@ -122,7 +127,7 @@ class AO3ChallengeEntryTests(unittest.TestCase):
             scope = dict(time=time, native_transport=lambda: contextlib.nullcontext('proxy'),
                          sync_playwright=Mock(return_value=manager), closing=contextlib.closing,
                          allowed_url=lambda url: True, HOSTS={'archiveofourown.org', 'challenges.cloudflare.com'},
-                         urlsplit=urlsplit, re=__import__('re'), Error=BrowserError, BrowserTimeout=BrowserError,
+                         parse_qs=parse_qs, urlsplit=urlsplit, re=__import__('re'), Error=BrowserError, BrowserTimeout=BrowserError,
                          work_document=Mock(return_value='<main>Work</main>'), complete=Mock(return_value=False),
                          Path=Path, MAX_BYTES=10000)
             exec(compile(ast.Module(body=nodes, type_ignores=[]), 'ao3-browser-test', 'exec'), scope)
@@ -134,5 +139,19 @@ class AO3ChallengeEntryTests(unittest.TestCase):
             scope['work_document'].side_effect = ['', '<main>Work</main>']
             fallback = scope['run']('123')
             self.assertEqual(fallback, result)
+            self.assertEqual([call.args[0] for call in page.goto.call_args_list], [full, origin, target])
+            for invalid in ('https://example.com/works/123?view_adult=true', origin.replace('123', '456')):
+                prompts = iter([invalid])
+                with self.assertRaises(scope['BrowserFailure']) as error:
+                    scope['run']('123')
+                self.assertEqual(error.exception.reason, 'invalid_adult_prompt')
+            prompts = iter([origin, origin])
+            with self.assertRaises(scope['BrowserFailure']) as error:
+                scope['run']('123')
+            self.assertEqual(error.exception.reason, 'repeated_adult_prompt')
+            page.goto.reset_mock()
+            prompts = iter([origin, None])
+            scope['work_document'].side_effect = None
+            self.assertEqual(scope['run']('123'), result)
         self.assertEqual(result['download'], '<html>Complete work</html>')
         self.assertEqual([call.args[0] for call in page.goto.call_args_list], [full, origin, target])

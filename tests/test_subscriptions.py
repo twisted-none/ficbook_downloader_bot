@@ -37,7 +37,7 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(from_user=SimpleNamespace(id=123), answer=AsyncMock())
         self.store.subscriptions.access_periods.return_value = dict(paid_until=None, granted_until=None, permanent=False)
         await self.subscribe(message, self.store)
-        self.assertIn('Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, RanobeHub, Ranobe.me, Взахлёб и Litnet',
+        self.assertIn('Ficbook, Fikbooks, AO3, Wattpad, Hogwartsnet, RanobeLIB, Взахлёб и Litnet',
                       message.answer.await_args.args[0])
         self.assertIn('написать мне об этом (<a href="https://t.me/twistednone">@twistednone</a>)',
                       message.answer.await_args.args[0])

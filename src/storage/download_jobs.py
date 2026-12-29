@@ -9,7 +9,7 @@ from pathlib import Path
 import sqlite3
 
 from src.storage.library import Library
-from src.sources.registry import site_key
+from src.sources.registry import is_supported_source, site_key
 
 
 restoring_job: ContextVar[int | None] = ContextVar('restoring_job', default=None)
@@ -59,6 +59,9 @@ class DownloadJobs:
         self.entries = {row[0]: SavedDownload(row[0], json.loads(row[1]), json.loads(row[2]))
                         for row in self.db.execute('SELECT id, payload, checkpoint FROM downloads '
                                                    'WHERE bot_id = ? ORDER BY id', (bot_id,))}
+        # Retain retired sources on disk without scheduling them or reserving queue slots.
+        self.entries = {key: item for key, item in self.entries.items()
+                        if not item.payload.get('url') or is_supported_source(item.payload['url'])}
         self._regular_count = sum(not entry.payload.get('alert') for entry in self.entries.values())
         self.paused = self.db.execute('SELECT 1 FROM paused WHERE bot_id = ?', (bot_id,)).fetchone() is not None
         self.cutoff = 0
